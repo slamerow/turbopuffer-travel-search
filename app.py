@@ -11,7 +11,7 @@ import streamlit as st
 from prepare_data import PRIVATE_DIR
 from results_writer import save_results
 from rewrite import LOW_CONFIDENCE, MODEL as REWRITE_MODEL, RewriteError, is_low_confidence, rewrite_query
-from search import DEFAULT_HYBRID, TUNED_HYBRID, search_all
+from search import DEFAULT_HYBRID, TUNED_HYBRID, ai_judged, build_filters, search_all
 from tpuf_client import NAMESPACE, REGION
 
 st.set_page_config(page_title="Travel search · turbopuffer", page_icon="🔎", layout="wide")
@@ -34,6 +34,7 @@ METHODS = {
     "keyword": ("🔤 Keyword", "BM25: matches your exact words. Rare words count more."),
     "semantic": ("🧭 Semantic", "Vector search: matches meaning, even with different words."),
     "hybrid": ("🔀 Hybrid", "Both at once, merged by rank (Reciprocal Rank Fusion)."),
+    "ai_judged": ("⭐ Reranked", "turbopuffer's reranker shortlists 60 places, then an AI reads each note in context and picks the order."),
 }
 EXAMPLES = ["vibey atmosphere or experience", "relaxing hot spring bath", "ethical place to see rescued animals",
             "Taipei night market street food"]
@@ -59,7 +60,7 @@ def esc(text):
 
 
 def render_grid(results, group):
-    cols = st.columns(3, gap="medium")
+    cols = st.columns(len(results), gap="medium")
     for col, (method, res) in zip(cols, results.items()):
         name, blurb = METHODS[method]
         with col:
@@ -121,6 +122,8 @@ with tab_search:
                                "with a 'visited N times' tag.")
         tuned = st.toggle("Use tuned hybrid blend", value=True,
                           help=f"Tuned: {TUNED_HYBRID.label()}. Default: {DEFAULT_HYBRID.label()}.")
+        judged = st.toggle("Add the ⭐ Reranked column (best scores; ~2 s, sends masked notes of the top 30 to the AI)",
+                           value=True)
         save = st.checkbox("Also save these results to a shareable file (results/ folder)")
 
     # ---- Results ---------------------------------------------------------------
@@ -135,10 +138,13 @@ with tab_search:
             results = search_all(query, **filters, group=group,
                                      config=TUNED_HYBRID if tuned else DEFAULT_HYBRID)
 
+        if judged:
+            with st.spinner("Reranking…"):
+                results["ai_judged"] = ai_judged(query, build_filters(**filters), group=group)
         render_grid(results, group)
 
         # ---- v2: query rewriting when semantic search isn't confident ----------
-        low = is_low_confidence(results["semantic"])
+        low = False  # v3: the ⭐ Reranked column handles vague searches better; rewrite is on-demand only
         force = st.button("✨ Sharpen this search with AI", help="Sends only your search words to a small AI "
                           "model, which rewrites them into a concrete description. turbopuffer then searches again.")
         if low or force:
@@ -160,7 +166,7 @@ with tab_search:
 
         st.divider()
         st.caption("How to read scores: they aren't comparable across columns. Keyword: higher is better. "
-                   "Semantic: a distance, so lower is better. Hybrid: fused rank points, higher is better. "
+                   "Semantic: a distance, so lower is better. Hybrid: fused rank points, higher is better. Reranked: the order is the AI judge's; the score shown is turbopuffer's reranker score (0 to 1), kept for reference. "
                    f"Timings are informational only, not a benchmark. Namespace `{NAMESPACE}`.")
         if save:
             path = save_results(query, filters, results)
