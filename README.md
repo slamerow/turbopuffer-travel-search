@@ -15,6 +15,7 @@ I built it to understand the product firsthand: the developer experience, how th
 | `evaluate.py` | The 16 test queries (10 tuning + 6 held-out) with the right answers written down in advance, plus scoring. |
 | `run_tests.py` | Scores every method against those answers (`results/scorecard.md`) and writes side-by-side results. |
 | `tune_hybrid.py` | Tries 16 ways of blending keyword and semantic rankings, picks the best on the tuning set, and checks it on the held-out set. |
+| `rewrite.py` / `eval_rewrite.py` | v2: optional AI query rewriting for vague searches, and its evaluation. |
 | `IMPROVEMENTS.md` | What I noticed, what I changed, and before/after numbers. |
 | `FRICTION.md` | Live log of what confused or surprised me in the docs, SDK and setup. |
 | `EXPLAINER.md` | One-page plain-English explainer and likely interview questions. |
@@ -108,6 +109,15 @@ Scored by place, top 5, against answers written down in advance:
 
 1. **Grouping repeat visits** cut result slots wasted on already-shown places from 17 of 226 to 0.
 2. **Tuning the hybrid blend** closed most of the gap to semantic search and held up on queries it never saw (16 to 17 held-out). It still didn't beat semantic alone on this data, where meaning matters more than exact words.
+
+## v2: AI query rewriting for vague searches
+
+**v1's limit:** the notes are mostly logistics, so mood-style questions ("vibey", "chill") had little to match. **v2** sends *only the search words* to a small AI model (`anthropic/claude-haiku-5.5` via OpenRouter). The model rewrites them into a concrete description, and turbopuffer searches again. The AI never sees trip data and never answers the question itself. This step is optional (`OPENROUTER_API_KEY` in `.env`) and runs when semantic search isn't confident, or when you click "✨ Sharpen this search". *This is a deliberate, approved change from the original "no chatbot" brief.*
+
+Measured (`eval_rewrite.py`, full table in IMPROVEMENTS.md):
+- **Vague queries:** rewriting clearly helped. "vibey atmosphere or experience" went from a scattered mix to the lantern-lit stroll, a night market and Gion at dusk. "Chill" found cafés, parks and quiet neighborhood walks.
+- **Specific queries:** rewriting *everything* hurt. Semantic fell from 44 to 34 hits out of 53, because the AI embellished good queries. Rewriting only when not confident left them roughly unchanged (43/53).
+- **When to rewrite** is the hard part. Raw distance is a blunt signal for "vague": one-word queries look weak even when they're fine.
 
 ## Open-ended query example: "vibey atmosphere or experience"
 

@@ -30,6 +30,12 @@ The catch I found: RRF trusts both judges equally. When the keyword judge is con
 4. **Repeated activities hog the results.** Five Big Brother Mouse visits filled all five slots. Grouping by place, with turbopuffer's `limit.per` option, took the wasted slots from 17 to 0. I had to merge the two rankings *before* grouping, or the same place got split into two and lost credit.
 5. **The setup was fast once Python was sorted.** The hard parts were privacy cleaning and a 256-document batch limit for native embeddings, which I only found through an error message. The search itself was a few lines of code.
 
+## v2: sharpening vague questions
+
+My notes are mostly logistics, so a question like "something vibey" had little to match. v2 adds a small AI step. When the search isn't confident, the AI rewrites the question into a concrete description ("lantern-lit streets, live music, night markets"), and turbopuffer searches again. The AI sees only the question, never my data, and doesn't answer anything itself.
+
+What I measured: it clearly improved vague questions. But rewriting *every* question made specific ones worse, because the AI embellished them. On semantic search, right answers fell from 44 to 34 out of 53. Rewriting only when confidence is low kept specific questions roughly unchanged. The hard part is knowing when a question is vague.
+
 ## Five questions a turbopuffer engineer will likely ask, with suggested answers
 
 **1. "Why did you choose native embeddings over running your own model?"**
