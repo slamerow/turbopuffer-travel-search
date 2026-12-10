@@ -74,3 +74,40 @@ A running log of what I noticed, what I changed, and what happened, using real n
 **Rewording it** as `lively evening atmosphere with lanterns and music` gave coherent results from every method: Gion Matsuri at night, Gion at dusk + Pontocho, Ningle Terrace at dusk, the cruise's evening karaoke. **Semantic** and **hybrid** put a Gion Matsuri night first.
 
 **Read.** "Vibe" is personal. The data is mostly planning notes, so they say *what* and *when*, rarely *how it felt*. Search can only find feelings that someone wrote down. Describing the vibe you want works far better than asking for "vibey."
+
+---
+
+## 5. v2: AI query rewriting for vague searches
+
+**What we saw (v1's limit).** The uploaded notes are mostly logistics ("pickup at [time], bring cash"), not how places felt. So mood-style searches like "vibey atmosphere or experience" had nothing to match against. Semantic search returned a scattered mix, and its best match was weak, at distance 0.69.
+
+**What we changed.** When semantic search isn't confident (best match distance above 0.65), a small AI model (`anthropic/claude-haiku-5.5` via OpenRouter) rewrites the user's words into a concrete description. turbopuffer then searches again with that description. The app also has a "✨ Sharpen this search" button.
+- The AI sees **only the search words**, never trip data or results.
+- It never answers; it only rephrases.
+- The app shows the original and sharpened results one above the other.
+- This adds an AI step that the original brief ruled out (it said "no chatbot"). Eli approved the change.
+
+**Results on vague queries** (no answer key, so judged by eye plus best-match distance):
+
+| Query | Best distance before → after | Top results after rewriting |
+|---|---|---|
+| vibey atmosphere or experience | 0.69 → 0.51 | Lantern-lit riverside stroll, Tonghua night market, Gion at dusk + Pontocho, Ningle Terrace at dusk |
+| somewhere fun | 0.59 → 0.45 | Sunset deck party, village day boat, aerial yoga, a farm visit, a cooking class |
+| chill | 0.67 → 0.46 | Yanaka + Kayaba Coffee, Kasai Rinkai Park, Slow afternoon, Shimokitazawa wander |
+| something memorable for a rainy day | 0.65 → 0.62 | Still weak: the notes rarely mention indoor or rain |
+
+Distances before and after come from different query text, so they're a rough signal of a closer match, not a strict score.
+
+**Results on the 16 answer-keyed queries** (hits@5 out of 53, by place):
+
+| Method | Original words | Always rewrite | Rewrite only when not confident |
+|---|---|---|---|
+| Keyword | 28 | 29 | 30 |
+| Semantic | 44 | **34** | 43 |
+| Hybrid (tuned) | 41 | 37 | 42 |
+
+**Honest read.**
+- **Rewriting helps vague queries and hurts specific ones.** Rewriting everything dropped semantic from 44 to 34. The AI turned "relaxing hot spring bath" into "steam rising over warm mineral water…" and lost the onsen rows. It also turned "scenic train or boat ride" into a long scene description that scored 0 of 5.
+- **So rewriting is gated on low confidence.** With that gate, the specific queries were roughly unchanged (semantic 44 → 43, hybrid 41 → 42, keyword 28 → 30). Only "temple" and "museum" triggered it.
+- **The trigger is imperfect.** One-word queries look "weak" even when they're fine, and "somewhere fun" (0.59) didn't trigger even though it's vague. The button covers those cases.
+- **The story:** v1 was limited by what was written in the notes. v2 sharpens the *question* instead of rewriting the *data*. It's worth doing only for vague questions, and knowing when a question is vague is the hard part.
