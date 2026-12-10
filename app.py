@@ -10,6 +10,7 @@ import streamlit as st
 
 from prepare_data import PRIVATE_DIR
 from results_writer import save_results
+from rewrite import LOW_CONFIDENCE, MODEL as REWRITE_MODEL, RewriteError, is_low_confidence, rewrite_query
 from search import DEFAULT_HYBRID, TUNED_HYBRID, search_all
 from tpuf_client import NAMESPACE, REGION
 
@@ -34,8 +35,8 @@ METHODS = {
     "semantic": ("🧭 Semantic", "Vector search: matches meaning, even with different words."),
     "hybrid": ("🔀 Hybrid", "Both at once, merged by rank (Reciprocal Rank Fusion)."),
 }
-EXAMPLES = ["relaxing hot spring bath", "ethical place to see rescued animals",
-            "handmade knives like Kappabashi", "Taipei night market street food"]
+EXAMPLES = ["vibey atmosphere or experience", "relaxing hot spring bath", "ethical place to see rescued animals",
+            "Taipei night market street food"]
 
 
 def pretty(category):
@@ -55,6 +56,37 @@ def filter_options():
 
 def esc(text):
     return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def render_grid(results, group):
+    cols = st.columns(3, gap="medium")
+    for col, (method, res) in zip(cols, results.items()):
+        name, blurb = METHODS[method]
+        with col:
+            st.subheader(name)
+            st.markdown(f"<div class='method-blurb'>{blurb}</div>", unsafe_allow_html=True)
+            if res.error:
+                st.error(res.error)
+                continue
+            if not res.rows:
+                st.info("No matches. Try fewer filters or different words.")
+            for i, row in enumerate(res.rows, 1):
+                desc = row["description"] or ""
+                desc = desc[:200] + ("…" if len(desc) > 200 else "")
+                with st.container(border=True):
+                    st.markdown(
+                        f"<span class='score'>score {row['score']:.3g}</span>"
+                        f"<b>{i}. {esc(row['title'])}</b><br>"
+                        f"<span class='meta'>📍 {esc(row['city'])}, {esc(row['country'])}</span>"
+                        f"<span class='chip'>{esc(pretty(row['category']))}</span>"
+                        + (f"<span class='chip visits'>visited {row['visit_count']}×</span>"
+                           if group and (row.get('visit_count') or 1) > 1 else "") +
+                        f"<div class='desc'>{esc(desc)}</div>",
+                        unsafe_allow_html=True)
+            if res.latency_ms is not None:
+                st.markdown(f"<div class='timing'>⏱ {res.latency_ms:.0f} ms round trip · cache {res.cache or 'unknown'}"
+                            f" · {REGION}</div>", unsafe_allow_html=True)
+
 
 
 # ---- Header ----------------------------------------------------------------
@@ -103,33 +135,28 @@ with tab_search:
             results = search_all(query, **filters, group=group,
                                      config=TUNED_HYBRID if tuned else DEFAULT_HYBRID)
 
-        cols = st.columns(3, gap="medium")
-        for col, (method, res) in zip(cols, results.items()):
-            name, blurb = METHODS[method]
-            with col:
-                st.subheader(name)
-                st.markdown(f"<div class='method-blurb'>{blurb}</div>", unsafe_allow_html=True)
-                if res.error:
-                    st.error(res.error)
-                    continue
-                if not res.rows:
-                    st.info("No matches. Try fewer filters or different words.")
-                for i, row in enumerate(res.rows, 1):
-                    desc = row["description"] or ""
-                    desc = desc[:200] + ("…" if len(desc) > 200 else "")
-                    with st.container(border=True):
-                        st.markdown(
-                            f"<span class='score'>score {row['score']:.3g}</span>"
-                            f"<b>{i}. {esc(row['title'])}</b><br>"
-                            f"<span class='meta'>📍 {esc(row['city'])}, {esc(row['country'])}</span>"
-                            f"<span class='chip'>{esc(pretty(row['category']))}</span>"
-                            + (f"<span class='chip visits'>visited {row['visit_count']}×</span>"
-                               if group and (row.get('visit_count') or 1) > 1 else "") +
-                            f"<div class='desc'>{esc(desc)}</div>",
-                            unsafe_allow_html=True)
-                if res.latency_ms is not None:
-                    st.markdown(f"<div class='timing'>⏱ {res.latency_ms:.0f} ms round trip · cache {res.cache or 'unknown'}"
-                                f" · {REGION}</div>", unsafe_allow_html=True)
+        render_grid(results, group)
+
+        # ---- v2: query rewriting when semantic search isn't confident ----------
+        low = is_low_confidence(results["semantic"])
+        force = st.button("✨ Sharpen this search with AI", help="Sends only your search words to a small AI "
+                          "model, which rewrites them into a concrete description. turbopuffer then searches again.")
+        if low or force:
+            best = results["semantic"].rows[0]["score"] if results["semantic"].rows else None
+            reason = (f"Semantic search wasn't confident (best match distance {best:.2f}, above {LOW_CONFIDENCE})."
+                      if low and best is not None else "You asked to sharpen this search.")
+            try:
+                with st.spinner("Asking the AI to sharpen the question…"):
+                    rewritten = rewrite_query(query)
+                st.markdown(f"### ✨ AI-sharpened search\n{reason} The AI only saw your words, never the trip data. "
+                            f"It rewrote them as:\n\n> **{esc(rewritten)}**")
+                with st.spinner("Searching again…"):
+                    results2 = search_all(rewritten, **filters, group=group,
+                                          config=TUNED_HYBRID if tuned else DEFAULT_HYBRID)
+                render_grid(results2, group)
+                st.caption(f"Rewrite model: {REWRITE_MODEL} via OpenRouter.")
+            except RewriteError as e:
+                st.warning(f"{reason} Couldn't sharpen it: {e}")
 
         st.divider()
         st.caption("How to read scores: they aren't comparable across columns. Keyword: higher is better. "
