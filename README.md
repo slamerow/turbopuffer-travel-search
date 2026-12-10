@@ -10,9 +10,12 @@ I built it to understand the product firsthand: the developer experience, how th
 |---|---|
 | `prepare_data.py` | Joins the private Activities + Legs CSVs on `leg_id`, drops excluded rows and masks private details. It then runs a strict privacy check that blocks output if anything suspicious remains. It writes the clean file **outside** the repo. |
 | `ingest.py` | Uploads to turbopuffer namespace `eli-travel-search-v1`. Safe to re-run: activity IDs are the document IDs, so re-running overwrites instead of duplicating. |
-| `search.py` | The three methods plus filters, with clear error messages. `uv run python search.py your query` works from the terminal. |
-| `app.py` | Streamlit UI: a search box, three filters, and the top 5 from each method side by side. |
-| `run_tests.py` | Runs the 10 agreed test queries and writes a side-by-side Markdown report to `results/`. |
+| `search.py` | The three methods plus filters and repeat-visit grouping, with clear error messages. `uv run python search.py your query` works from the terminal. |
+| `app.py` | Streamlit UI: a search box, filters, the top 5 from each method side by side, and a Scorecard tab. `Travel Search.command` launches it with a double-click on a Mac. |
+| `evaluate.py` | The 16 test queries (10 tuning + 6 held-out) with the right answers written down in advance, plus scoring. |
+| `run_tests.py` | Scores every method against those answers (`results/scorecard.md`) and writes side-by-side results. |
+| `tune_hybrid.py` | Tries 16 ways of blending keyword and semantic rankings, picks the best on the tuning set, and checks it on the held-out set. |
+| `IMPROVEMENTS.md` | What I noticed, what I changed, and before/after numbers. |
 | `FRICTION.md` | Live log of what confused or surprised me in the docs, SDK and setup. |
 | `EXPLAINER.md` | One-page plain-English explainer and likely interview questions. |
 
@@ -68,6 +71,8 @@ I wrote down which records *should* come back for each query **before** running 
 | 9 | beach | country = Vietnam | 2 | 3 | 3 | 4 |
 | 10 | temple | Japan + temple_shrine | 3 | 5 | 5 | 5 |
 
+These first-pass numbers count rows and use the out-of-the-box hybrid blend. For the later scoring by place, the tuned hybrid and 6 held-out queries, see **Improvements** below.
+
 ## Observations (what I actually saw)
 
 **Keyword (BM25) was the most precise on exact names.** For "Fushimi Inari", BM25 returned exactly one result, the right one, and stopped. Semantic and hybrid also ranked it first, but filled the rest of the list with other Kyoto temples. For an exact-name lookup, "nothing else matches" is the honest answer.
@@ -86,16 +91,31 @@ Weighting semantic 2:1 (`rerank_by=("RRF", {"weights": [2, 1]})`) improved queri
 
 **Filters were the most reliable way to improve relevance.** Adding `city = Taipei` to query 7 put all three Taipei food spots in the top 3 for *every* method. That includes keyword, which scored 0 without the filter. With `country = Japan` and `category = temple_shrine`, semantic and hybrid got 5 of 5. Filtering and ranking happen in one query, with no second step.
 
-**Repeated activities crowd the results.** "Big Brother Mouse" (5 visits) fills all five slots in every method, which leaves no room for anything else. The two identical "Long onsen + kaiseki dinner" rows got *identical* semantic scores and took two slots. A real product would probably merge repeats or group results by title. turbopuffer has a `group_by` option for that, which I didn't try.
+**Repeated activities crowd the results.** "Big Brother Mouse" (5 visits) fills all five slots in every method, which leaves no room for anything else. The two identical "Long onsen + kaiseki dinner" rows got *identical* semantic scores and took two slots. **Fixed afterwards:** results are now grouped by place with turbopuffer's `limit.per` diversification. See IMPROVEMENTS.md.
 
 **Latency (informational only).** Every query reported turbopuffer's own `cache_temperature: hot`. Round trips from a Mac on home Wi-Fi to aws-us-east-1 were mostly 60–200 ms, with one outlier around 440 ms. I never saw a cold query, so I can't say anything about cold-start behavior.
+
+## Improvements after the first pass (details in IMPROVEMENTS.md)
+
+Scored by place, top 5, against answers written down in advance:
+
+| | Tuning set (10 queries) | Held-out set (6 queries) |
+|---|---|---|
+| Keyword only | 13/31 | 15/22 |
+| Semantic only | **26/31** | **18/22** |
+| Hybrid, default blend | 21/31 | 16/22 |
+| Hybrid, tuned (semantic 2:1, 10 candidates each) | 24/31 | 17/22 |
+
+1. **Grouping repeat visits** cut result slots wasted on already-shown places from 17 of 226 to 0.
+2. **Tuning the hybrid blend** closed most of the gap to semantic search and held up on queries it never saw (16 to 17 held-out). It still didn't beat semantic alone on this data, where meaning matters more than exact words.
 
 ## Limitations
 
 - 276 documents, 10 queries and one person judging relevance. These are anecdotes, not statistics.
 - The relevance lists are mine, written beforehand, and others might judge differently. For example, is a cheese-making workshop a "hands-on workshop"? I said partly.
 - Masking removes words, and tags like `[name]` get indexed as words. Some activities lost useful context.
-- I tried only one embedding model and the default BM25 settings. No reranking model, no `group_by`, and no score threshold.
+- I tried only one embedding model and the default BM25 settings. No reranking model and no score threshold.
+- The hybrid blend was tuned on 10 queries and checked on only 6 held-out ones. That's enough to see a direction, not to prove a setting.
 
 ## Friction summary (details in FRICTION.md)
 

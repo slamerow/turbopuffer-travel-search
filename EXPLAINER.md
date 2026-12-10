@@ -18,14 +18,16 @@ Imagine two judges each ranking the contestants. One judge reads for exact words
 
 Something both judges like rises to the top. Something only one judge loves still scores well. turbopuffer does this on its own servers, in one request.
 
-The catch I found: RRF trusts both judges equally. When the keyword judge is confidently wrong (for example, ranking "spring rolls" first for "hot spring"), that mistake gets promoted. You can give one judge more weight, but no single weighting was best for every query.
+The catch I found: RRF trusts both judges equally. When the keyword judge is confidently wrong (for example, ranking "spring rolls" first for "hot spring"), that mistake gets promoted.
+
+**How I improved it:** I tried 16 blends, tuned on 10 queries and checked on 6 the tuning never saw. Giving the meaning judge twice the weight raised hybrid from 21 to 24 right answers out of 31, and from 16 to 17 out of 22 on the unseen queries. Semantic alone still edged it out (18/22), because on travel notes meaning matters more than exact words.
 
 ## What surprised me
 
 1. **Hybrid wasn't automatically better.** It beat both methods on one query and tied on five. On the other four it did worse than semantic alone.
 2. **Filters mattered more than the ranking method.** Adding "city = Taipei" fixed the keyword search's 0-for-3 result instantly.
 3. **Semantic search is never "empty."** It always returns its nearest five, even when nothing fits. Keyword search can honestly say "no match."
-4. **Repeated activities hog the results.** Five Big Brother Mouse visits filled all five slots.
+4. **Repeated activities hog the results.** Five Big Brother Mouse visits filled all five slots. Grouping by place, with turbopuffer's `limit.per` option, took the wasted slots from 17 to 0. I had to merge the two rankings *before* grouping, or the same place got split into two and lost credit.
 5. **The setup was fast once Python was sorted.** The hard parts were privacy cleaning and a 256-document batch limit for native embeddings, which I only found through an error message. The search itself was a few lines of code.
 
 ## Five questions a turbopuffer engineer will likely ask, with suggested answers
@@ -34,7 +36,7 @@ The catch I found: RRF trusts both judges equally. When the keyword judge is con
 One model handles both documents and queries, so there's no risk of a mismatch. There was no second API key and nothing to host. It cost a fraction of a cent for my data. The trade-offs are that text leaves my laptop for inference (so I masked it first), and I'm tied to the models turbopuffer offers.
 
 **2. "Hybrid underperformed semantic on some queries. Why, and what would you try next?"**
-RRF only looks at rank, not confidence, so a BM25 top result that's noise gets the same points as a great semantic match. Next I'd try weighted RRF tuned on a few labelled queries, or a reranking model on the merged top 20. turbopuffer supports both. I'd also try a cut-off on BM25 scores so weak keyword matches don't make the list.
+RRF only looks at rank, not confidence, so a BM25 top result that's noise gets the same points as a great semantic match. I tried weighted RRF: tuned on 10 queries, checked on 6 held-out ones. Semantic 2:1 lifted hybrid from 21/31 to 24/31 and from 16/22 to 17/22 on the held-out set, but semantic alone was still slightly better (18/22). My read: this data rewards meaning, and hybrid earns its keep on rare names, codes and exact phrases, which my queries barely tested. Next I'd add those queries and try a reranking model on the merged top 20.
 
 **3. "What does this tell you about turbopuffer's performance or cost?"**
 Honestly, nothing. It's 276 documents. Queries came back in roughly 60–200 ms from my home Wi-Fi, and turbopuffer reported every one as "hot" (cached), so I never saw a cold query. turbopuffer's pitch is about scale: lots of data sitting cheaply in object storage, with a cache for what's in use. You'd need far more data and realistic traffic to evaluate it.
@@ -47,4 +49,4 @@ The quickstart. It defaults to a region the docs themselves say to avoid, says i
 
 ## Talking points in 30 seconds
 
-"I indexed my real travel data, about 276 activities, in turbopuffer with native embeddings, and compared keyword, semantic and hybrid search on ten queries I'd scored in advance. Keyword was most precise on exact names. Semantic won every 'describe what I want' query. Hybrid helped on mixed queries but isn't free relevance, because rank fusion can promote keyword noise. Metadata filters were the biggest single win. The setup took an afternoon, and most of that was privacy cleaning, not turbopuffer."
+"I indexed my real travel data, about 276 activities, in turbopuffer with native embeddings, and compared keyword, semantic and hybrid search on queries with answers I wrote down in advance. Keyword was most precise on exact names. Semantic won the 'describe what I want' queries. Out of the box, hybrid lost to semantic because rank fusion promotes keyword noise. Tuning the blend closed most of that gap, and the gain held on queries I hadn't tuned on. Grouping repeat visits stopped one place from filling the whole page, and metadata filters were the biggest single win. The setup took an afternoon, and most of that was privacy cleaning, not turbopuffer."
