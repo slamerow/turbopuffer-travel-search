@@ -122,7 +122,7 @@ with tab_search:
                                "with a 'visited N times' tag.")
         tuned = st.toggle("Use tuned hybrid blend", value=True,
                           help=f"Tuned: {TUNED_HYBRID.label()}. Default: {DEFAULT_HYBRID.label()}.")
-        judged = st.toggle("Add the ⭐ Reranked column (best scores; ~2 s, sends masked notes of the top 30 to the AI)",
+        judged = st.toggle("Add the ⭐ Reranked column (best scores; ~2 s, sends masked notes of up to 60 places to the AI)",
                            value=True)
         save = st.checkbox("Also save these results to a shareable file (results/ folder)")
 

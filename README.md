@@ -1,6 +1,6 @@
-# Travel search with turbopuffer: keyword vs semantic vs hybrid
+# Travel search with turbopuffer: keyword vs semantic vs hybrid, then reranking
 
-A small, hands-on experiment. I loaded 276 activities from a real (privacy-masked) five-month family trip into [turbopuffer](https://turbopuffer.com). Then I ran the same queries three ways: keyword (BM25), semantic (vector), and hybrid (both, fused with Reciprocal Rank Fusion). I also ran them with and without metadata filters (country, city, category).
+A small, hands-on experiment. I loaded 276 activities from a real (privacy-masked) five-month family trip into [turbopuffer](https://turbopuffer.com). Then I ran the same queries three ways: keyword (BM25), semantic (vector), and hybrid (both, fused with Reciprocal Rank Fusion). I also ran them with and without metadata filters (country, city, category). Later versions added AI query rewriting (v2) and turbopuffer's native reranker plus an AI judge (v3).
 
 I built it to understand the product firsthand: the developer experience, how the search methods behave, and where the trade-offs are. **It is not a benchmark.** With only 276 documents, it says nothing about scale, cost or performance.
 
@@ -33,6 +33,8 @@ uv run python ingest.py
 uv run streamlit run app.py   # opens http://localhost:8501
 ```
 
+Optional: add `OPENROUTER_API_KEY=` to `.env` for the v2 "✨ Sharpen" button and the v3 ⭐ Reranked column. Without it, those two features show an error message and everything else works.
+
 ## Architecture (deliberately minimal)
 
 ```
@@ -49,11 +51,12 @@ private CSVs ──prepare_data.py──▶ clean_activities.jsonl (outside repo
 ```
 
 - **One text field, three methods.** `text` is the title plus the masked description. The schema marks it for both BM25 indexing and native embedding. turbopuffer creates the vectors itself: for documents when they're written, and for queries through `("Embed", query)`. That guarantees the same model on both sides, with no separate embedding API or local model.
-- **Hybrid** sends one `multi_query` with two sub-queries (vector top 20 and BM25 top 20, same filters) and `rerank_by=("RRF",)`. turbopuffer fuses them on the server. Each document gets 1/(60 + rank) points from each list it appears in, and the points are added up.
+- **Hybrid** sends one `multi_query` with two sub-queries (vector and BM25, same filters) and `rerank_by=("RRF", ...)`. Out of the box that's 20 candidates each with equal weight; the tuned version the app uses by default takes 10 each and weights semantic 2:1. turbopuffer fuses them on the server. Each document gets 1/(60 + rank) points from each list it appears in, and the points are added up.
 - **Privacy.**
   - Excluded: flight, check-in and admin rows (83), plus rows mentioning two specific people (4).
   - Masked as `[name]`, `[time]` and so on: names, initials, times, prices, codes, flight numbers, phone numbers, emails, links, street addresses and lodging names.
-  - Never sent: dates, addresses, URLs, notes, flights and coordinates.
+  - Never sent: the dates, times, location-name, address, URL and separate `notes` columns, and all flight details. Only the title, masked description, category, country and city are uploaded.
+  - v3 only: the masked title and description of up to 60 candidate places go to an AI model via OpenRouter for judging. The v2 rewrite sends only the search words.
   - A second scanner fails the build if anything slips through, printing only IDs and rule names. Raw and cleaned data never enter Git.
 
 ## Results: the 10 test queries
@@ -81,7 +84,7 @@ These first-pass numbers count rows and use the out-of-the-box hybrid blend. For
 
 **Keyword failed on meaning and was fooled by shared words.** For "relaxing hot spring bath", it ranked a *spring rolls* cooking class first. The Hakone onsen rows never say "hot spring", so BM25 couldn't find them. For "ethical place to see rescued animals", it pulled in an egg-coffee café.
 
-**Semantic search won every conceptual query** (3–7). It found the onsen rows from "hot spring", the bear and primate sanctuaries from "rescued animals", and the batik and eco-printing classes from "fabric dyeing". On query 7 it put all three Taipei food spots first, even though "Taipei" appears only in the city field, not in the searchable text. My guess, which I haven't verified, is that the model knows Raohe and Yongkang are in Taipei.
+**Semantic search was best on most conceptual queries** (3, 5, 6, 7; hybrid edged it on 4). It found the onsen rows from "hot spring", the bear and primate sanctuaries from "rescued animals", and the batik and eco-printing classes from "fabric dyeing". On query 7 it put all three Taipei food spots first, even though "Taipei" appears only in the city field, not in the searchable text. My guess, which I haven't verified, is that the model knows Raohe and Yongkang are in Taipei.
 
 **Semantic search never says "no match."** It always returns the 5 nearest documents, relevant or not. For the hot-spring query, its 5th result was "Slow afternoon" in Madrid.
 
@@ -113,7 +116,7 @@ Scored by place, top 5, against answers written down in advance:
 
 ## v2: AI query rewriting for vague searches
 
-**v1's limit:** the notes are mostly logistics, so mood-style questions ("vibey", "chill") had little to match. **v2** sends *only the search words* to a small AI model (`anthropic/claude-haiku-5.5` via OpenRouter). The model rewrites them into a concrete description, and turbopuffer searches again. The AI never sees trip data and never answers the question itself. This step is optional (`OPENROUTER_API_KEY` in `.env`) and runs when semantic search isn't confident, or when you click "✨ Sharpen this search". *This is a deliberate, approved change from the original "no chatbot" brief.*
+**v1's limit:** the notes are mostly logistics, so mood-style questions ("vibey", "chill") had little to match. **v2** sends *only the search words* to a small AI model (`anthropic/claude-haiku-5.5` via OpenRouter). The model rewrites them into a concrete description, and turbopuffer searches again. The AI never sees trip data and never answers the question itself. It's optional (`OPENROUTER_API_KEY` in `.env`) and runs when you click "✨ Sharpen this search". I first tried running it automatically whenever semantic search looked unconfident, but that signal was unreliable (see below), so it's now on demand.
 
 Measured (`eval_rewrite.py`, full table in IMPROVEMENTS.md):
 - **Vague queries:** rewriting clearly helped. "vibey atmosphere or experience" went from a scattered mix to the lantern-lit stroll, a night market and Gion at dusk. "Chill" found cafés, parks and quiet neighborhood walks.
@@ -122,23 +125,25 @@ Measured (`eval_rewrite.py`, full table in IMPROVEMENTS.md):
 
 ## v3: judging each activity in context
 
-v2 fixed vague *questions*, but "good vibes" still missed Eli's most atmospheric activities, because their notes are short and practical. v3 adds a two-stage search, shown as the ⭐ Reranked column in the app:
+v2 helped vague *questions*, but "good vibes" still missed my most atmospheric activities (a lantern-lit riverside stroll, Ningle Terrace at dusk), because their notes are short and practical. A sparse note doesn't mean a dull activity. v3 adds a two-stage search, shown as the ⭐ Reranked column in the app:
 1. Semantic and keyword search each pull their top 100 from turbopuffer.
 2. turbopuffer's native reranker (`zeroentropy/zerank-2`) shortlists the best 60 places. Then an AI judge (Claude Haiku via OpenRouter) reads those masked notes and orders them, judging the activity in context rather than the length of the note.
 
 Measured (`eval_rerank.py`, details in IMPROVEMENTS.md section 7), hits in the top 5:
-- **"good vibes"** (Eli's 7-item key, at most 5 fit): semantic 0, reranker alone 1, v3 **4**.
+- **"good vibes"** (my 7-item answer key; at most 5 fit in a top 5): semantic 0, reranker alone 1, v3 **4**.
 - **Specific searches didn't regress:** tuning 31/31 (semantic 26), held-out 17–19 across 4 runs (semantic 18).
 - **The key lesson: the reranker only reorders what stage 1 finds.** At 50 results per method, only 3 of the 7 right answers reached it; at 100, 5 did. Measure that first.
-- **Costs:** about 2–3 seconds per search, and the masked notes of the top 60 places go to OpenRouter (approved).
+- **Costs:** about 2–3 seconds per search instead of ~0.1 s, plus an OpenRouter call that sends masked notes for up to 60 places.
+- **Still missed:** the Shifen sky lanterns and Tonghua night market. Semantic search ranks Shifen 183rd of 276 for "good vibes", and even when shown both, the AI judge preferred dusk walks. I didn't tune the judge's instructions to force them in, since that would fit the test to the answer.
 
 ## Open-ended query example: "vibey atmosphere or experience"
 
-No answer key exists for "vibe", so this is exploration, not scoring. Keyword grabbed notes that literally say "vibe" (a pool club, a walking street). Semantic returned a loose mix; its best match had a distance of 0.69, weaker than the 0.30–0.60 typical of specific queries. Hybrid inherited both. Rephrasing it as "lively evening atmosphere with lanterns and music" gave coherent answers from all three methods: Gion Matsuri at night, Gion at dusk, Ningle Terrace at dusk, the cruise's evening karaoke. Search can only match what's written down, and these notes mostly describe logistics, not how a place felt.
+This query has no answer key (only "good vibes" does), so this is exploration, not scoring. It describes the v1 methods. Keyword grabbed notes that literally say "vibe" (a pool club, a walking street). Semantic returned a loose mix; its best match had a distance of 0.69, weaker than the 0.30–0.60 typical of specific queries. Hybrid inherited both. Rephrasing it as "lively evening atmosphere with lanterns and music" gave coherent answers from all three methods: Gion Matsuri at night, Gion at dusk, Ningle Terrace at dusk, the cruise's evening karaoke. Search can only match what's written down, and these notes mostly describe logistics, not how a place felt.
 
 ## Limitations
 
-- 276 documents, 10 queries and one person judging relevance. These are anecdotes, not statistics.
+- 276 documents, 16 answer-keyed queries plus one open-ended one, and one person judging relevance. These are anecdotes, not statistics.
+- The AI steps (v2 rewrite, v3 judge) aren't perfectly repeatable: results shift slightly between runs. I wrote the judge's instructions after seeing the sparse-note problem, so the "good vibes" result isn't a blind test.
 - The relevance lists are mine, written beforehand, and others might judge differently. For example, is a cheese-making workshop a "hands-on workshop"? I said partly.
 - Masking removes words, and tags like `[name]` get indexed as words. Some activities lost useful context.
 - I tried only one embedding model and the default BM25 settings, and no score threshold. v3 adds one reranking model plus an AI judge, tested on one open-ended query.
@@ -153,4 +158,4 @@ No answer key exists for "vibe", so this is exploration, not scoring. Keyword gr
 4. Native embeddings limit each write to 256 documents. I only found that out from an error message, though a friendly one.
 5. `top_k` vs `limit`, and `multi_query` appearing only on the hybrid page, sent me to the SDK source to check.
 6. `$dist` means "higher is better" for BM25 and "lower is better" for vectors.
-7. **Pleasant surprise:** one field can be both BM25-indexed and natively embedded, so hybrid search needed no separate embedding pipeline. The whole build is about 600 lines of Python, most of it privacy cleaning and UI.
+7. **Pleasant surprise:** one field can be both BM25-indexed and natively embedded, so hybrid search needed no separate embedding pipeline. The whole build is about 1,250 lines of Python, most of it privacy cleaning, evaluation scripts and UI.
