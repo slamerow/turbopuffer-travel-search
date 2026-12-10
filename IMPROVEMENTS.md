@@ -111,3 +111,15 @@ Distances before and after come from different query text, so they're a rough si
 - **So rewriting is gated on low confidence.** With that gate, the specific queries were roughly unchanged (semantic 44 → 43, hybrid 41 → 42, keyword 28 → 30). Only "temple" and "museum" triggered it.
 - **The trigger is imperfect.** One-word queries look "weak" even when they're fine, and "somewhere fun" (0.59) didn't trigger even though it's vague. The button covers those cases.
 - **The story:** v1 was limited by what was written in the notes. v2 sharpens the *question* instead of rewriting the *data*. It's worth doing only for vague questions, and knowing when a question is vague is the hard part.
+
+---
+
+## 6. Correction: "good vibes" screenshot vs my check (2026-12-10)
+
+**What happened.** I reported that "Slow afternoon" ranked #10 for "good vibes", with all top matches between 0.74 and 0.78. Eli's screenshot of the app showed it at #3 with 0.546. Both were real, but they showed different searches:
+- My check ran the **original words**, "good vibes". The best match was 0.738, which is above the 0.65 threshold, so the app automatically ran an AI rewrite.
+- Eli's screenshot showed the **AI-sharpened results** under the "✨ AI-sharpened search" heading. The rewrite read "good vibes" as *relaxed and unhurried* ("sunset beach walks, slow garden strolls, lazy afternoons…"). That's why a "Slow afternoon" note matches well there.
+
+**Also observed.** The rewrite is not repeatable. Two runs gave two different phrasings, and the Tonghua night market ranked #5 on one run and #29 on the other. The app doesn't make it obvious enough which grid you're looking at.
+
+**What that means.** "Good vibes" is ambiguous: Eli means lively and atmospheric, the AI guessed relaxed. Rewriting sharpens the *question* but can't judge each *activity's* full context. The next fix should judge the candidates themselves (see section 7, pending Eli's approval).
