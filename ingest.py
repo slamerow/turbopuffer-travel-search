@@ -33,6 +33,9 @@ SCHEMA = {
     "category": {"type": "string", "filterable": True},
     "country": {"type": "string", "filterable": True},
     "city": {"type": "string", "filterable": True},
+    # Repeat-visit grouping: same place on different days shares a place_key.
+    "place_key": {"type": "string", "filterable": True},
+    "visit_count": {"type": "int", "filterable": False},
 }
 
 

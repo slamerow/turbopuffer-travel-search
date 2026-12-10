@@ -4,12 +4,13 @@ Run:  uv run streamlit run app.py   (or double-click "Travel Search.command")
 """
 
 import json
+from pathlib import Path
 
 import streamlit as st
 
 from prepare_data import PRIVATE_DIR
 from results_writer import save_results
-from search import search_all
+from search import DEFAULT_HYBRID, TUNED_HYBRID, search_all
 from tpuf_client import NAMESPACE, REGION
 
 st.set_page_config(page_title="Travel search · turbopuffer", page_icon="🔎", layout="wide")
@@ -23,6 +24,7 @@ st.markdown("""
          font-size: 0.75rem; margin-left: 4px; white-space: nowrap;}
   .score {color: #9CA3AF; font-size: 0.75rem; float: right;}
   .desc {color: #374151; font-size: 0.85rem; margin-top: 0.3rem;}
+  .visits {background: #FEF3C7; color: #92400E;}
   .timing {color: #9CA3AF; font-size: 0.75rem; margin-top: 0.4rem;}
 </style>
 """, unsafe_allow_html=True)
@@ -61,69 +63,108 @@ st.markdown("Search 276 activities from a five-month trip three different ways a
             "side by side. Built on [turbopuffer](https://turbopuffer.com).")
 
 countries, cities, categories = filter_options()
+tab_search, tab_score = st.tabs(["🔎 Search", "📊 Scorecard"])
 
-if "query" not in st.session_state:
-    st.session_state.query = ""
+with tab_search:
 
-st.markdown("**Try:** ")
-ex_cols = st.columns(len(EXAMPLES))
-for col, ex in zip(ex_cols, EXAMPLES):
-    if col.button(ex, use_container_width=True):
-        st.session_state.query = ex
+    if "query" not in st.session_state:
+        st.session_state.query = ""
 
-query = st.text_input("Search", key="query", placeholder="Describe what you're looking for…",
-                      label_visibility="collapsed")
+    st.markdown("**Try:** ")
+    ex_cols = st.columns(len(EXAMPLES))
+    for col, ex in zip(ex_cols, EXAMPLES):
+        if col.button(ex, use_container_width=True):
+            st.session_state.query = ex
 
-with st.expander("Filters", expanded=False):
-    c1, c2, c3 = st.columns(3)
-    country = c1.selectbox("Country", ["Any"] + countries)
-    city = c2.selectbox("City", ["Any"] + cities)
-    category = c3.selectbox("Category", ["Any"] + categories, format_func=lambda c: c if c == "Any" else pretty(c))
-    save = st.checkbox("Also save these results to a shareable file (results/ folder)")
+    query = st.text_input("Search", key="query", placeholder="Describe what you're looking for…",
+                          label_visibility="collapsed")
 
-# ---- Results ---------------------------------------------------------------
-if query:
-    pick = lambda v: None if v == "Any" else v
-    filters = {"country": pick(country), "city": pick(city), "category": pick(category)}
-    active = ", ".join(v if k != "category" else pretty(v) for k, v in filters.items() if v)
-    if active:
-        st.caption(f"Filtered to: {active}")
+    with st.expander("Filters", expanded=False):
+        c1, c2, c3 = st.columns(3)
+        country = c1.selectbox("Country", ["Any"] + countries)
+        city = c2.selectbox("City", ["Any"] + cities)
+        category = c3.selectbox("Category", ["Any"] + categories, format_func=lambda c: c if c == "Any" else pretty(c))
+        group = st.toggle("Group repeat visits (show each place once)", value=True,
+                          help="Some places were visited several times. Grouped, each place appears once "
+                               "with a 'visited N times' tag.")
+        tuned = st.toggle("Use tuned hybrid blend", value=True,
+                          help=f"Tuned: {TUNED_HYBRID.label()}. Default: {DEFAULT_HYBRID.label()}.")
+        save = st.checkbox("Also save these results to a shareable file (results/ folder)")
 
-    with st.spinner("Searching…"):
-        results = search_all(query, **filters)
+    # ---- Results ---------------------------------------------------------------
+    if query:
+        pick = lambda v: None if v == "Any" else v
+        filters = {"country": pick(country), "city": pick(city), "category": pick(category)}
+        active = ", ".join(v if k != "category" else pretty(v) for k, v in filters.items() if v)
+        if active:
+            st.caption(f"Filtered to: {active}")
 
-    cols = st.columns(3, gap="medium")
-    for col, (method, res) in zip(cols, results.items()):
-        name, blurb = METHODS[method]
-        with col:
-            st.subheader(name)
-            st.markdown(f"<div class='method-blurb'>{blurb}</div>", unsafe_allow_html=True)
-            if res.error:
-                st.error(res.error)
-                continue
-            if not res.rows:
-                st.info("No matches. Try fewer filters or different words.")
-            for i, row in enumerate(res.rows, 1):
-                desc = row["description"] or ""
-                desc = desc[:200] + ("…" if len(desc) > 200 else "")
-                with st.container(border=True):
-                    st.markdown(
-                        f"<span class='score'>score {row['score']:.3g}</span>"
-                        f"<b>{i}. {esc(row['title'])}</b><br>"
-                        f"<span class='meta'>📍 {esc(row['city'])}, {esc(row['country'])}</span>"
-                        f"<span class='chip'>{esc(pretty(row['category']))}</span>"
-                        f"<div class='desc'>{esc(desc)}</div>",
-                        unsafe_allow_html=True)
-            if res.latency_ms is not None:
-                st.markdown(f"<div class='timing'>⏱ {res.latency_ms:.0f} ms round trip · cache {res.cache or 'unknown'}"
-                            f" · {REGION}</div>", unsafe_allow_html=True)
+        with st.spinner("Searching…"):
+            results = search_all(query, **filters, group=group,
+                                     config=TUNED_HYBRID if tuned else DEFAULT_HYBRID)
 
-    st.divider()
-    st.caption("How to read scores: they aren't comparable across columns. Keyword: higher is better. "
-               "Semantic: a distance, so lower is better. Hybrid: fused rank points, higher is better. "
-               f"Timings are informational only, not a benchmark. Namespace `{NAMESPACE}`.")
-    if save:
-        path = save_results(query, filters, results)
-        st.success(f"Saved to {path}")
-else:
-    st.info("Type a search above, or click one of the examples.")
+        cols = st.columns(3, gap="medium")
+        for col, (method, res) in zip(cols, results.items()):
+            name, blurb = METHODS[method]
+            with col:
+                st.subheader(name)
+                st.markdown(f"<div class='method-blurb'>{blurb}</div>", unsafe_allow_html=True)
+                if res.error:
+                    st.error(res.error)
+                    continue
+                if not res.rows:
+                    st.info("No matches. Try fewer filters or different words.")
+                for i, row in enumerate(res.rows, 1):
+                    desc = row["description"] or ""
+                    desc = desc[:200] + ("…" if len(desc) > 200 else "")
+                    with st.container(border=True):
+                        st.markdown(
+                            f"<span class='score'>score {row['score']:.3g}</span>"
+                            f"<b>{i}. {esc(row['title'])}</b><br>"
+                            f"<span class='meta'>📍 {esc(row['city'])}, {esc(row['country'])}</span>"
+                            f"<span class='chip'>{esc(pretty(row['category']))}</span>"
+                            + (f"<span class='chip visits'>visited {row['visit_count']}×</span>"
+                               if group and (row.get('visit_count') or 1) > 1 else "") +
+                            f"<div class='desc'>{esc(desc)}</div>",
+                            unsafe_allow_html=True)
+                if res.latency_ms is not None:
+                    st.markdown(f"<div class='timing'>⏱ {res.latency_ms:.0f} ms round trip · cache {res.cache or 'unknown'}"
+                                f" · {REGION}</div>", unsafe_allow_html=True)
+
+        st.divider()
+        st.caption("How to read scores: they aren't comparable across columns. Keyword: higher is better. "
+                   "Semantic: a distance, so lower is better. Hybrid: fused rank points, higher is better. "
+                   f"Timings are informational only, not a benchmark. Namespace `{NAMESPACE}`.")
+        if save:
+            path = save_results(query, filters, results)
+            st.success(f"Saved to {path}")
+    else:
+        st.info("Type a search above, or click one of the examples.")
+
+with tab_score:
+    path = Path(__file__).parent / "results" / "scorecard.json"
+    if not path.exists():
+        st.info("No scorecard yet. Run:  uv run python run_tests.py")
+    else:
+        data = json.loads(path.read_text())
+        st.markdown(
+            "Before running anything, I wrote down which activities *should* come back for each test query. "
+            "This scores each method against those answers. **Hits** = right places in the top 5. "
+            "**MRR** = how high the first right answer ranks on average (1.0 = always first). "
+            "The **held-out** queries were never used to tune hybrid, so they're the fairer test. "
+            "It's 16 hand-labelled queries: a sanity check, not a benchmark.")
+        for key, label in (("tuning", "Tuning set: 10 Phase 1 queries"), ("holdout", "Held-out set: 6 new queries")):
+            st.subheader(label)
+            tot = data[key]["totals"]
+            mcols = st.columns(len(tot))
+            for c, (name, v) in zip(mcols, tot.items()):
+                c.metric(name, f"{v['hits']}/{v['possible']}", f"MRR {v['mrr']}", delta_color="off")
+            table = []
+            for r in data[key]["rows"]:
+                row = {"Test": r["test"], "Query": r["query"]}
+                for name, m in r["methods"].items():
+                    row[name] = f"{m['hits']}/{m['possible']}" + (f"  (1st @{m['first']})" if m["first"] else "  (none)")
+                table.append(row)
+            st.dataframe(table, hide_index=True, use_container_width=True)
+        st.caption(f"Run {data['run_at']}. Hybrid tuned = {data['tuned']}; default = {data['default']}. "
+                   "Repeat visits grouped.")

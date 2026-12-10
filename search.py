@@ -1,11 +1,15 @@
-"""The three search methods, plus optional metadata filters.
+"""The three search methods, plus optional metadata filters and repeat-visit grouping.
 
 - keyword:  BM25 full-text ranking on the `text` field
 - semantic: vector similarity; turbopuffer embeds the query with the same model as the documents
-- hybrid:   both of the above in one request, merged with Reciprocal Rank Fusion (RRF)
+- hybrid:   both in one request, merged with Reciprocal Rank Fusion (RRF)
 
-RRF in one line: every result earns 1 / (60 + its rank) from each list it appears in, and
-the points are added up. Items ranked well by both methods rise to the top.
+RRF in one line: every result earns weight / (rank_constant + its rank) from each list it
+appears in, and the points are added up. Items ranked well by both methods rise to the top.
+
+Grouping: documents for the same place on different days share a `place_key`. With
+group=True, turbopuffer's `limit.per` returns at most one document per place, and the
+row reports how many visits that place had (`visit_count`).
 """
 
 import time
@@ -15,14 +19,31 @@ import turbopuffer
 
 from tpuf_client import REGION, get_namespace
 
-DISPLAY = ["title", "description", "category", "country", "city"]
-CANDIDATES = 20  # how deep each list goes before fusion
+DISPLAY = ["title", "description", "category", "country", "city", "place_key", "visit_count"]
+
+
+@dataclass
+class HybridConfig:
+    """How hybrid blends the two rankings. DEFAULT is turbopuffer's out-of-the-box RRF."""
+    semantic_weight: float = 1
+    keyword_weight: float = 1
+    rank_constant: int = 60
+    depth: int = 20  # how many candidates each method contributes before fusion
+
+    def label(self):
+        return (f"weights {self.semantic_weight:g}:{self.keyword_weight:g} (semantic:keyword), "
+                f"k={self.rank_constant}, depth {self.depth}")
+
+
+DEFAULT_HYBRID = HybridConfig()
+# Chosen by tune_hybrid.py on the 10 original test queries, then checked on 6 held-out queries.
+TUNED_HYBRID = HybridConfig(semantic_weight=2, keyword_weight=1, rank_constant=60, depth=10)
 
 
 @dataclass
 class SearchResult:
     method: str
-    rows: list = field(default_factory=list)  # dicts: id, title, description, category, country, city, score
+    rows: list = field(default_factory=list)  # dicts: id, title, ..., visit_count, score
     latency_ms: float | None = None  # round trip measured from this laptop
     server_ms: float | None = None
     cache: str | None = None  # turbopuffer's own label: hot / warm / cold
@@ -37,23 +58,35 @@ def build_filters(country=None, city=None, category=None):
     return parts[0] if len(parts) == 1 else ("And", tuple(parts))
 
 
+def _limit(k, group):
+    if not group:
+        return k
+    return {"per": {"attributes": ["place_key"], "limit": 1}, "total": k}
+
+
 def _rows(raw_rows):
     out = []
     for r in raw_rows:
         d = r.model_dump() if hasattr(r, "model_dump") else dict(r)
-        out.append({
-            "id": d.get("id"),
-            **{k: d.get(k) for k in DISPLAY},
-            "score": d.get("$dist"),
-        })
+        out.append({"id": d.get("id"), **{k: d.get(k) for k in DISPLAY}, "score": d.get("$dist")})
     return out
+
+
+def _one_per_place(rows, k):
+    seen, out = set(), []
+    for r in rows:
+        if r["place_key"] in seen:
+            continue
+        seen.add(r["place_key"])
+        out.append(r)
+    return out[:k]
 
 
 def _perf(res):
     perf = getattr(res, "performance", None)
     if perf is None:
         return None, None
-    get = (lambda k: getattr(perf, k, None)) if not isinstance(perf, dict) else perf.get
+    get = (lambda key: getattr(perf, key, None)) if not isinstance(perf, dict) else perf.get
     return get("server_total_ms"), get("cache_temperature")
 
 
@@ -76,42 +109,46 @@ def _run(method, fn):
     return SearchResult(method, rows, latency, server_ms, cache)
 
 
-def keyword(query, filters=None, k=5):
+def _query(rank_by, filters, k, group):
+    res = get_namespace().query(rank_by=rank_by, filters=filters, limit=_limit(k, group),
+                                include_attributes=DISPLAY)
+    return res, _rows(res.rows)
+
+
+def keyword(query, filters=None, k=5, group=True):
+    return _run("keyword", lambda: _query(("text", "BM25", query), filters, k, group))
+
+
+def semantic(query, filters=None, k=5, group=True):
+    return _run("semantic", lambda: _query(("text", "ANN", ("Embed", query)), filters, k, group))
+
+
+def hybrid(query, filters=None, k=5, group=True, config=TUNED_HYBRID):
     def fn():
-        res = get_namespace().query(rank_by=("text", "BM25", query), filters=filters,
-                                    limit=k, include_attributes=DISPLAY)
-        return res, _rows(res.rows)
-    return _run("keyword", fn)
-
-
-def semantic(query, filters=None, k=5):
-    def fn():
-        res = get_namespace().query(rank_by=("text", "ANN", ("Embed", query)), filters=filters,
-                                    limit=k, include_attributes=DISPLAY)
-        return res, _rows(res.rows)
-    return _run("semantic", fn)
-
-
-def hybrid(query, filters=None, k=5):
-    def fn():
-        sub = {"filters": filters, "limit": CANDIDATES, "include_attributes": DISPLAY}
-        if filters is None:
-            sub.pop("filters")
+        # Sub-queries are NOT grouped: if each list kept a different visit of the same place,
+        # RRF would see two unrelated IDs and split that place's points between them
+        # (observed: "Big Brother Mouse" fell to #3). Group after fusion instead.
+        sub = {"limit": config.depth, "include_attributes": DISPLAY}
+        if filters is not None:
+            sub["filters"] = filters
         res = get_namespace().multi_query(
             queries=[
                 {"rank_by": ("text", "ANN", ("Embed", query)), **sub},
                 {"rank_by": ("text", "BM25", query), **sub},
             ],
-            rerank_by=("RRF",),
-            limit=k,
+            rerank_by=("RRF", {"weights": [config.semantic_weight, config.keyword_weight],
+                               "rank_constant": config.rank_constant}),
+            limit=config.depth * 2 if group else k,
         )
-        return res, _rows(res.results[0].rows)[:k]
+        rows = _rows(res.results[0].rows)
+        return res, (_one_per_place(rows, k) if group else rows[:k])
     return _run("hybrid", fn)
 
 
-def search_all(query, country=None, city=None, category=None, k=5):
+def search_all(query, country=None, city=None, category=None, k=5, group=True, config=TUNED_HYBRID):
     f = build_filters(country, city, category)
-    return {"keyword": keyword(query, f, k), "semantic": semantic(query, f, k), "hybrid": hybrid(query, f, k)}
+    return {"keyword": keyword(query, f, k, group), "semantic": semantic(query, f, k, group),
+            "hybrid": hybrid(query, f, k, group, config)}
 
 
 if __name__ == "__main__":
@@ -123,4 +160,5 @@ if __name__ == "__main__":
         if r.error:
             print("  ERROR:", r.error)
         for i, row in enumerate(r.rows, 1):
-            print(f"  {i}. {row['id']} {row['title']}  [{row['city']}, {row['category']}]  score={row['score']}")
+            visits = f" ×{row['visit_count']} visits" if (row.get("visit_count") or 1) > 1 else ""
+            print(f"  {i}. {row['id']} {row['title']}{visits}  [{row['city']}, {row['category']}]  score={row['score']}")

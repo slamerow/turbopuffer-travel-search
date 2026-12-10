@@ -139,6 +139,19 @@ def privacy_violations(doc, lodging, flights):
     return hits
 
 
+def place_key(city, title):
+    """Same place, different day -> same key. "Big Brother Mouse - second visit" and
+    "Big Brother Mouse" in Luang Prabang both become "luang prabang|big brother mouse"."""
+    s = title.lower()
+    s = re.sub(r"\(.*?\)", "", s)                                     # "(early)", "(optional)"
+    s = re.sub(r"\s+-\s+\w+\s+visit\b", "", s)                        # "- second visit"
+    s = re.sub(r"^(first|second|third|final|last|2nd|3rd|\d+th)\s+(round of\s+)?", "", s)
+    s = re.sub(r"^visit\s+", "", s)                                    # "Visit Pool Club"
+    s = re.sub(r"\s+(ii|iii|iv)$|\s+(#\d+|day\s+\d+)\b", "", s)       # "II", "#1", "Day 2"
+    s = re.sub(r"[^a-z0-9\[\] ]+", " ", s)
+    return f"{city.lower()}|{re.sub(r'\s+', ' ', s).strip()}"
+
+
 def main():
     activities = read_csv(ACTIVITIES_CSV)
     legs = read_csv(LEGS_CSV)
@@ -170,6 +183,14 @@ def main():
             "city": city,
         })
 
+    # Repeat visits: tag each doc with a place key and how many visits share it.
+    counts = {}
+    for d in docs:
+        d["place_key"] = place_key(d["city"], d["title"])
+        counts[d["place_key"]] = counts.get(d["place_key"], 0) + 1
+    for d in docs:
+        d["visit_count"] = counts[d["place_key"]]
+
     problems = {d["id"]: privacy_violations(d, lodging, flights) for d in docs}
     problems = {k: v for k, v in problems.items() if v}
 
@@ -181,7 +202,7 @@ def main():
         sys.exit(1)
 
     PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
-    fields = ["id", "title", "description", "category", "country", "city"]
+    fields = ["id", "title", "description", "category", "country", "city", "visit_count"]
     with open(PRIVATE_DIR / "clean_activities.csv", "w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         w.writeheader()
