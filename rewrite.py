@@ -52,7 +52,7 @@ def rewrite_query(query, timeout=20):
         r = requests.post(
             "https://openrouter.ai/api/v1/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
-            json={"model": MODEL, "temperature": 0, "max_tokens": 80,
+            json={"model": MODEL, "temperature": 0, "max_tokens": 1000,
                   "messages": [{"role": "system", "content": SYSTEM},
                                {"role": "user", "content": query}]},
             timeout=timeout,
@@ -68,3 +68,45 @@ def rewrite_query(query, timeout=20):
     if not text:
         raise RewriteError("The AI returned an empty rewrite.")
     return text
+
+
+# ---- Option B: AI judge over search candidates (approved by Eli 2026-12-10) ----------
+# Sends the MASKED title + description of up to ~30 candidates (the same cleaned text
+# already stored in turbopuffer) plus the question. Returns candidate IDs in best-first order.
+JUDGE_SYSTEM = (
+    "You rank travel activities from someone's trip notes by how well each one fits their search. "
+    "Judge the whole activity in context (what it is, where, the atmosphere it implies), not how "
+    "many words the note has: a short, sparse note is not automatically a good match. "
+    "Reply with only a JSON array of the IDs of the best matches, best first, at most 10 IDs."
+)
+
+
+def judge(query, rows, timeout=40):
+    import json as _json
+    key = os.getenv("OPENROUTER_API_KEY")
+    if not key:
+        raise RewriteError("No OpenRouter key in .env.")
+    items = "\n".join(f"{r['id']}: {r['title']} ({r['city']}, {r['category']}). {(r['description'] or '')[:300]}"
+                      for r in rows)
+    try:
+        resp = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": MODEL, "temperature": 0, "max_tokens": 2000,
+                  "messages": [{"role": "system", "content": JUDGE_SYSTEM},
+                               {"role": "user", "content": f"Search: {query}\n\nActivities:\n{items}"}]},
+            timeout=timeout,
+        )
+    except requests.RequestException:
+        raise RewriteError("Could not reach OpenRouter.") from None
+    if resp.status_code != 200:
+        raise RewriteError(f"OpenRouter error (HTTP {resp.status_code}).")
+    text = resp.json()["choices"][0]["message"].get("content") or ""
+    start, end = text.find("["), text.rfind("]")
+    try:
+        ids = _json.loads(text[start:end + 1])
+    except ValueError:
+        raise RewriteError("The AI judge returned something that wasn't a list of IDs.") from None
+    by_id = {r["id"]: r for r in rows}
+    ordered = [by_id[i] for i in ids if i in by_id]
+    return ordered + [r for r in rows if r["id"] not in {o["id"] for o in ordered}]

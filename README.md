@@ -16,6 +16,7 @@ I built it to understand the product firsthand: the developer experience, how th
 | `run_tests.py` | Scores every method against those answers (`results/scorecard.md`) and writes side-by-side results. |
 | `tune_hybrid.py` | Tries 16 ways of blending keyword and semantic rankings, picks the best on the tuning set, and checks it on the held-out set. |
 | `rewrite.py` / `eval_rewrite.py` | v2: optional AI query rewriting for vague searches, and its evaluation. |
+| `eval_rerank.py` | v3: turbopuffer's native reranker and the AI judge, scored on all three answer sets. |
 | `IMPROVEMENTS.md` | What I noticed, what I changed, and before/after numbers. |
 | `FRICTION.md` | Live log of what confused or surprised me in the docs, SDK and setup. |
 | `EXPLAINER.md` | One-page plain-English explainer and likely interview questions. |
@@ -119,6 +120,18 @@ Measured (`eval_rewrite.py`, full table in IMPROVEMENTS.md):
 - **Specific queries:** rewriting *everything* hurt. Semantic fell from 44 to 34 hits out of 53, because the AI embellished good queries. Rewriting only when not confident left them roughly unchanged (43/53).
 - **When to rewrite** is the hard part. Raw distance is a blunt signal for "vague": one-word queries look weak even when they're fine.
 
+## v3: judging each activity in context
+
+v2 fixed vague *questions*, but "good vibes" still missed Eli's most atmospheric activities, because their notes are short and practical. v3 adds a two-stage search, shown as the ⭐ Reranked column in the app:
+1. Semantic and keyword search each pull their top 100 from turbopuffer.
+2. turbopuffer's native reranker (`zeroentropy/zerank-2`) shortlists the best 60 places. Then an AI judge (Claude Haiku via OpenRouter) reads those masked notes and orders them, judging the activity in context rather than the length of the note.
+
+Measured (`eval_rerank.py`, details in IMPROVEMENTS.md section 7), hits in the top 5:
+- **"good vibes"** (Eli's 7-item key, at most 5 fit): semantic 0, reranker alone 1, v3 **4**.
+- **Specific searches didn't regress:** tuning 31/31 (semantic 26), held-out 17–19 across 4 runs (semantic 18).
+- **The key lesson: the reranker only reorders what stage 1 finds.** At 50 results per method, only 3 of the 7 right answers reached it; at 100, 5 did. Measure that first.
+- **Costs:** about 2–3 seconds per search, and the masked notes of the top 60 places go to OpenRouter (approved).
+
 ## Open-ended query example: "vibey atmosphere or experience"
 
 No answer key exists for "vibe", so this is exploration, not scoring. Keyword grabbed notes that literally say "vibe" (a pool club, a walking street). Semantic returned a loose mix; its best match had a distance of 0.69, weaker than the 0.30–0.60 typical of specific queries. Hybrid inherited both. Rephrasing it as "lively evening atmosphere with lanterns and music" gave coherent answers from all three methods: Gion Matsuri at night, Gion at dusk, Ningle Terrace at dusk, the cruise's evening karaoke. Search can only match what's written down, and these notes mostly describe logistics, not how a place felt.
@@ -128,7 +141,8 @@ No answer key exists for "vibe", so this is exploration, not scoring. Keyword gr
 - 276 documents, 10 queries and one person judging relevance. These are anecdotes, not statistics.
 - The relevance lists are mine, written beforehand, and others might judge differently. For example, is a cheese-making workshop a "hands-on workshop"? I said partly.
 - Masking removes words, and tags like `[name]` get indexed as words. Some activities lost useful context.
-- I tried only one embedding model and the default BM25 settings. No reranking model and no score threshold.
+- I tried only one embedding model and the default BM25 settings, and no score threshold. v3 adds one reranking model plus an AI judge, tested on one open-ended query.
+- At 276 notes, the reranker could read everything. At real scale it can't, so stage 1 has to find the right candidates.
 - The hybrid blend was tuned on 10 queries and checked on only 6 held-out ones. That's enough to see a direction, not to prove a setting.
 
 ## Friction summary (details in FRICTION.md)

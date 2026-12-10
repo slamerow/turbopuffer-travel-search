@@ -145,6 +145,30 @@ def hybrid(query, filters=None, k=5, group=True, config=TUNED_HYBRID):
     return _run("hybrid", fn)
 
 
+RERANK_MODEL = "zeroentropy/zerank-2"  # turbopuffer native reranking; reads each candidate's full text
+
+
+def reranked(query, filters=None, k=5, group=True, depth=50, extra_queries=()):
+    """Two-stage search. Stage 1: semantic + keyword candidates (`depth` each, plus any extra
+    phrasings such as an AI rewrite). Stage 2: turbopuffer's reranking model reads every
+    candidate's full note next to the ORIGINAL question and reorders them."""
+    def fn():
+        sub = {"limit": depth, "include_attributes": DISPLAY + ["text"]}
+        if filters is not None:
+            sub["filters"] = filters
+        queries = [{"rank_by": ("text", "ANN", ("Embed", query)), **sub},
+                   {"rank_by": ("text", "BM25", query), **sub}]
+        queries += [{"rank_by": ("text", "ANN", ("Embed", q)), **sub} for q in extra_queries]
+        res = get_namespace().multi_query(
+            queries=queries,
+            rerank_by={"model": RERANK_MODEL, "attribute": "text", "query": query},
+            limit=depth if group else k,
+        )
+        rows = _rows(res.results[0].rows)
+        return res, (_one_per_place(rows, k) if group else rows[:k])
+    return _run("reranked", fn)
+
+
 def search_all(query, country=None, city=None, category=None, k=5, group=True, config=TUNED_HYBRID):
     f = build_filters(country, city, category)
     return {"keyword": keyword(query, f, k, group), "semantic": semantic(query, f, k, group),
@@ -162,3 +186,23 @@ if __name__ == "__main__":
         for i, row in enumerate(r.rows, 1):
             visits = f" ×{row['visit_count']} visits" if (row.get("visit_count") or 1) > 1 else ""
             print(f"  {i}. {row['id']} {row['title']}{visits}  [{row['city']}, {row['category']}]  score={row['score']}")
+
+
+def ai_judged(query, filters=None, k=5, group=True, candidates=60, depth=100):
+    """Option B: semantic + keyword each fetch `depth` candidates, turbopuffer's reranker narrows them
+    to `candidates` places, then the OpenRouter AI judge picks the order.
+    Wider is better for vague queries: at depth 50 only 3 of the 7 "good vibes" answers even reached
+    the reranker; at depth 100, 5 of 7 did. (At 276 docs you could rerank everything; at real scale
+    you can't, so the first stage still has to find them.)"""
+    from rewrite import RewriteError, judge
+    first = reranked(query, filters, k=candidates, group=group, depth=depth)
+    if first.error:
+        return SearchResult("ai_judged", error=first.error)
+    import time as _t
+    t0 = _t.perf_counter()
+    try:
+        rows = judge(query, first.rows)[:k]
+    except RewriteError as e:
+        return SearchResult("ai_judged", error=str(e))
+    return SearchResult("ai_judged", rows, (first.latency_ms or 0) + (_t.perf_counter() - t0) * 1000,
+                        first.server_ms, first.cache)

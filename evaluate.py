@@ -55,3 +55,10 @@ def score(rows, expected_ids, places, k=5):
             first = first or rank
         seen.add(p)
     return hits, min(k, len(expected)), first
+
+# Eli's own definition of an ambiguous query. Confirmed by Eli 2026-12-10 (four proposed,
+# three more added by Eli: Keawakapu sunset, Ningle Terrace at dusk, Shifen sky lanterns).
+VIBES_SET = [
+    ("V1 Open-ended", "good vibes", {},
+     ["a0227", "a0123", "a0066", "a0061", "a0017", "a0053", "a0134"]),
+]

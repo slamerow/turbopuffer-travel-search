@@ -122,4 +122,53 @@ Distances before and after come from different query text, so they're a rough si
 
 **Also observed.** The rewrite is not repeatable. Two runs gave two different phrasings, and the Tonghua night market ranked #5 on one run and #29 on the other. The app doesn't make it obvious enough which grid you're looking at.
 
-**What that means.** "Good vibes" is ambiguous: Eli means lively and atmospheric, the AI guessed relaxed. Rewriting sharpens the *question* but can't judge each *activity's* full context. The next fix should judge the candidates themselves (see section 7, pending Eli's approval).
+**What that means.** "Good vibes" is ambiguous: Eli means lively and atmospheric, the AI guessed relaxed. Rewriting sharpens the *question* but can't judge each *activity's* full context. The next fix should judge the candidates themselves (see section 7).
+
+---
+
+## 7. v3: judge each activity in context, and look wider first (2026-12-10)
+
+**The problem.** For "good vibes", Eli's clearly atmospheric activities ranked far down: semantic put the lantern-lit stroll at #144 and Tonghua night market at #108. Their notes are short and practical, so nothing in the words says "vibey". Eli's point: *a sparse note doesn't mean the activity isn't vibey; look at what the activity is.*
+
+**The answer key (confirmed by Eli).** Seven activities: Lantern-lit riverside stroll (Hoi An), Tonghua night market (Taipei), Gion Matsuri night, Gion at dusk + Pontocho (Kyoto), plus three Eli added: Sunset at Keawakapu Beach, Ningle Terrace at dusk, Shifen sky lantern release. A top-5 list can hold at most 5 of them.
+
+**What I built, in two stages.**
+1. **Find candidates.** Semantic and keyword search each pull their top results from turbopuffer.
+2. **Judge them.** turbopuffer's built-in reranker (`zeroentropy/zerank-2`) reads each candidate's full note next to the question and shortlists the best 60 places. Then an AI judge (Claude Haiku via OpenRouter, approved by Eli) reads those 60 masked notes and is told explicitly: judge the activity in context, not how many words the note has.
+
+**Step 1: turbopuffer's reranker alone (option A) wasn't enough.** It lifted the lantern stroll to #2, but scored only 1 of 5 on "good vibes" and slipped on the held-out set (16/22 vs semantic's 18/22).
+
+**Step 2: adding the AI judge (option B)** got 3 of 5. But two of Eli's answers could never appear, because **the reranker only reorders what stage 1 finds.** So I measured how many of the 7 even reach it:
+
+| How deep stage 1 looks | Semantic finds | Keyword finds | Both together |
+|---|---|---|---|
+| top 30 each | 1 of 7 | 1 of 7 | 2 of 7 |
+| top 50 each (v3a) | 2 of 7 | 1 of 7 | 3 of 7 |
+| top 100 each (v3b) | 4 of 7 | 1 of 7 | 5 of 7 |
+| all 276 | 7 of 7 | | 7 of 7 |
+
+**Step 3: look wider.** Going from 50 to 100 deep and letting the judge read 60 instead of 30 places:
+
+| Method | Tuning (of 31) | Held-out (of 22) | "good vibes" (of 5) |
+|---|---|---|---|
+| Semantic | 26 | 18 | 0 |
+| Hybrid (tuned) | 24 | 17 | 0 |
+| turbopuffer reranker only | 29 | 16 | 1 |
+| v3a: 50 deep, judge reads 30 | 31 | 18–20 | 3 |
+| **v3b: 100 deep, judge reads 60 (now in the app)** | **31** | **17–19** | **4** |
+
+Held-out is shown as a range because I ran it 4 times and the AI judge varies by a point or two between runs. The two versions are within that noise of each other and of plain semantic (18), so the wider version didn't hurt the specific searches. For "good vibes", v3b's top 5 in one run was: Lantern-lit stroll, Gwangalli Beach evening walk, Ningle Terrace at dusk, Gion at dusk, Hamoa Beach.
+
+**What still misses.** Tonghua night market and the Shifen lanterns don't make the top 10 even when the judge reads all 224 places. Their notes are about food stalls, a waterfall and a train, so the AI picks evening walks and dusk scenes first. Reading everything (all 276) scored *worse* at the top (3 of 5, not 4), because more choices meant more plausible distractors like a farewell beach dinner. I didn't tune the judge's instructions to force these two in, because that would be fitting the test to the answer.
+
+**Honest caveats.**
+- **Small sample.** "Good vibes" is one query with a 7-item key, so 3 → 4 out of 5 is one result moving. Directionally clear, statistically thin.
+- **I wrote the judge's instructions after seeing the sparse-note problem**, so the vibes result isn't a blind test. The tuning and held-out sets weren't used to write it, and they didn't drop.
+- **Not perfectly repeatable**: the AI judge's order shifts slightly between runs.
+- **Cost of the extra step**: about 2–3 seconds per search (vs ~0.1 s for semantic) and an OpenRouter call per search. Masked notes of the top 60 places go to OpenRouter, which Eli approved.
+- **At 276 notes you could rerank everything; at real scale you can't.** In a real product with millions of rows, stage 1 has to find the right candidates. The lesson that carries over: measure recall at stage 1 (did the right answers even make the shortlist?) before blaming the ranking.
+
+**The story so far.**
+- **v1** was limited by what was written in the notes.
+- **v2** sharpened vague *questions* with AI rewriting.
+- **v3** judges each *activity* in context, and looks wider before judging. That took "good vibes" from 0 of 5 to 4 of 5 without hurting the specific searches.

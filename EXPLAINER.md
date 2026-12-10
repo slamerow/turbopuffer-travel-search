@@ -36,13 +36,19 @@ My notes are mostly logistics, so a question like "something vibey" had little t
 
 What I measured: it clearly improved vague questions. But rewriting *every* question made specific ones worse, because the AI embellished them. On semantic search, right answers fell from 44 to 34 out of 53. Rewriting only when confidence is low kept specific questions roughly unchanged. The hard part is knowing when a question is vague.
 
+## v3: judging each activity, not just the words
+
+"Good vibes" still missed my best evenings, like the lantern-lit stroll in Hoi An, because the note just says "stroll, boat ride, street food". v3 adds two steps on top of the search. turbopuffer's built-in reranker reads each candidate note next to the question and shortlists 60. Then an AI judge reads those and orders them, told to judge what the activity *is*, not how much was written about it.
+
+What I measured: "good vibes" went from 0 to 4 of the top 5 on my 7-item answer key, and the specific searches held steady. The surprise: the first version only got 3, because **the reranker can only reorder what the first search hands it**. Only 3 of my 7 right answers were even in the first 50 results. Looking 100 deep got 5 of 7 into the pool. At my size I could just rerank everything, but at turbopuffer's scale you can't, so first-stage recall is the thing to measure.
+
 ## Five questions a turbopuffer engineer will likely ask, with suggested answers
 
 **1. "Why did you choose native embeddings over running your own model?"**
 One model handles both documents and queries, so there's no risk of a mismatch. There was no second API key and nothing to host. It cost a fraction of a cent for my data. The trade-offs are that text leaves my laptop for inference (so I masked it first), and I'm tied to the models turbopuffer offers.
 
 **2. "Hybrid underperformed semantic on some queries. Why, and what would you try next?"**
-RRF only looks at rank, not confidence, so a BM25 top result that's noise gets the same points as a great semantic match. I tried weighted RRF: tuned on 10 queries, checked on 6 held-out ones. Semantic 2:1 lifted hybrid from 21/31 to 24/31 and from 16/22 to 17/22 on the held-out set, but semantic alone was still slightly better (18/22). My read: this data rewards meaning, and hybrid earns its keep on rare names, codes and exact phrases, which my queries barely tested. Next I'd add those queries and try a reranking model on the merged top 20.
+RRF only looks at rank, not confidence, so a BM25 top result that's noise gets the same points as a great semantic match. I tried weighted RRF: tuned on 10 queries, checked on 6 held-out ones. Semantic 2:1 lifted hybrid from 21/31 to 24/31 and from 16/22 to 17/22 on the held-out set, but semantic alone was still slightly better (18/22). My read: this data rewards meaning, and hybrid earns its keep on rare names, codes and exact phrases, which my queries barely tested. Next I'd add those queries. I did later try turbopuffer's reranking model: on its own it helped the tuning set (29/31) but slipped on held-out (16/22).
 
 **3. "What does this tell you about turbopuffer's performance or cost?"**
 Honestly, nothing. It's 276 documents. Queries came back in roughly 60–200 ms from my home Wi-Fi, and turbopuffer reported every one as "hot" (cached), so I never saw a cold query. turbopuffer's pitch is about scale: lots of data sitting cheaply in object storage, with a cache for what's in use. You'd need far more data and realistic traffic to evaluate it.
