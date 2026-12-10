@@ -172,3 +172,13 @@ Held-out is shown as a range because I ran it 4 times and the AI judge varies by
 - **v1** was limited by what was written in the notes.
 - **v2** sharpened vague *questions* with AI rewriting.
 - **v3** judges each *activity* in context, and looks wider before judging. That took "good vibes" from 0 of 5 to 4 of 5 without hurting the specific searches.
+
+**Follow-up check: does every stage see the title? Yes.** Eli asked whether "Shifen sky lantern release" is judged on its title or only its description. Every stage sees the title:
+- Keyword, semantic and turbopuffer's reranker all use one `text` field built as "title. description", so the title is part of what's indexed.
+- The AI judge gets the title on its own line, plus city, category and the first 300 characters of the note.
+
+So the misses aren't caused by a missing title. They have two real causes:
+1. **Stage 1 doesn't fetch it.** Semantic search ranks Shifen #183 of 276 for "good vibes", so it's outside even the 100-deep pool. The words "good vibes" just don't sit close to "lantern release + waterfall" in the embedding.
+2. **When the AI does see it, it prefers others.** With all 276 notes reranked and Shifen in the judge's 60, the judge still chose dusk walks and evening scenes for its top 10.
+
+Fixing (1) at this size means reranking everything; fixing (2) means steering the judge toward the answer. I stopped here because of diminishing returns.
