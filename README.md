@@ -109,6 +109,10 @@ Scored by place, top 5, against answers written down in advance:
 1. **Grouping repeat visits** cut result slots wasted on already-shown places from 17 of 226 to 0.
 2. **Tuning the hybrid blend** closed most of the gap to semantic search and held up on queries it never saw (16 to 17 held-out). It still didn't beat semantic alone on this data, where meaning matters more than exact words.
 
+## Open-ended query example: "vibey atmosphere or experience"
+
+No answer key exists for "vibe", so this is exploration, not scoring. Keyword grabbed notes that literally say "vibe" (a pool club, a walking street). Semantic returned a loose mix; its best match had a distance of 0.69, weaker than the 0.30–0.60 typical of specific queries. Hybrid inherited both. Rephrasing it as "lively evening atmosphere with lanterns and music" gave coherent answers from all three methods: Gion Matsuri at night, Gion at dusk, Ningle Terrace at dusk, the cruise's evening karaoke. Search can only match what's written down, and these notes mostly describe logistics, not how a place felt.
+
 ## Limitations
 
 - 276 documents, 10 queries and one person judging relevance. These are anecdotes, not statistics.

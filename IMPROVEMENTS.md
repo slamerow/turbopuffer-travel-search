@@ -49,3 +49,28 @@ A running log of what I noticed, what I changed, and what happened, using real n
 - A reranking model on the merged top 20. turbopuffer supports this (`rerank_by` with a model), but it's an extra paid call, so it needs approval first.
 - Dropping keyword results with very low BM25 scores before merging, so weak keyword matches can't get in.
 - Queries with exact codes or rare names, to test where hybrid should win.
+
+---
+
+## 3. Answer key reviewed by the person who took the trip
+
+**What we saw.** Claude wrote the answer key (the expected results for all 16 test queries) before any search ran, but Claude wasn't on the trip.
+
+**What we changed.** Eli reviewed every query's expected results on 2026-12-10 and approved them without changes.
+
+**After.** Scores are unchanged. The difference is who stands behind them: the relevance judgements now come from the person who was there.
+
+---
+
+## 4. Open-ended "vibe" queries (exploration, no answer key)
+
+**What we tried.** `vibey atmosphere or experience`, grouped results, tuned hybrid.
+
+**What we saw.**
+- **Keyword** matched the literal word "vibe" in notes: a pool club, Sunday Walking Street, an aerial yoga class, "Afternoon at Beach or Pool". These were accidental matches on the word, not on what the query meant.
+- **Semantic** returned a scattered mix: a childcare block in Ubud, the Hoi An lantern stroll, "Slow afternoon". Its best match scored a distance of 0.69. Specific queries usually scored 0.30–0.60, so 0.69 means nothing was a strong match.
+- **Hybrid** inherited both problems.
+
+**Rewording it** as `lively evening atmosphere with lanterns and music` gave coherent results from every method: Gion Matsuri at night, Gion at dusk + Pontocho, Ningle Terrace at dusk, the cruise's evening karaoke. **Semantic** and **hybrid** put a Gion Matsuri night first.
+
+**Read.** "Vibe" is personal. The data is mostly planning notes, so they say *what* and *when*, rarely *how it felt*. Search can only find feelings that someone wrote down. Describing the vibe you want works far better than asking for "vibey."
