@@ -1,27 +1,30 @@
 """The itinerary agent: an AI model (via OpenRouter) that turns selected activities into a
-Google Doc by REQUESTING Composio's Google Docs tools. Nothing runs without human approval.
+Google Doc, and then the doc's days into Google Calendar events, by REQUESTING Composio tools.
+Nothing runs without human approval.
 
 The loop, in plain words:
-1. The app sends the model: the rules (system prompt), the selected activities (only those,
-   only safe fields), the user's instructions, and Composio's tool definitions.
-2. The model answers with a tool request ("call GOOGLEDOCS_CREATE_DOCUMENT with title=...").
-   The app does NOT run it. It parks it as "waiting for approval".
-3. A human clicks Approve. Only then the app asks Composio to run it, for the active user's
-   Google connection. Composio returns the result (e.g. the new document ID).
-4. The app hands that result back to the model, which requests the next step (write the
-   content into the document with that ID). Back to step 2.
+1. The app sends the model: the rules (system prompt), the input (selected activities, or the
+   finished itinerary plus a start date), and Composio's tool definitions for ONE service.
+2. The model answers with one or more tool requests. The app does NOT run them. It parks them
+   as "waiting for approval" and checks them (allowed tool? sensible dates?).
+3. A human approves each one. Only then the app asks Composio to run it, for the active user's
+   connection to that service. Composio returns the result (e.g. the new document's ID).
+4. The app hands the results back to the model, which requests the next step. Back to step 2.
 5. When the model stops requesting tools, the run is done.
 
-The run is a plain dict kept in Streamlit's session state. Every change goes through the
+Runs are plain dicts kept in Streamlit's session state. Every change goes through the
 functions below, which check the current status first, so a double click or a page rerun can't
 execute the same request twice.
 """
 
+import datetime as dt
 import json
 import os
 import re
 import time
 import uuid
+
+from zoneinfo import ZoneInfo
 
 import requests
 from dotenv import load_dotenv
@@ -32,40 +35,75 @@ load_dotenv()
 
 MODEL = os.getenv("AGENT_MODEL", "anthropic/claude-haiku-5.5")
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-MAX_MODEL_TURNS = 6  # safety stop: the job needs ~3 (create, write, final message)
+MAX_MODEL_TURNS = 6  # safety stop: each job needs about 3
 
-SYSTEM = f"""You are an itinerary-writing agent inside a travel app.
+SYSTEM_ITINERARY = f"""You are an itinerary-writing agent inside a travel app.
 
 You receive travel activities the user selected from their own trip notes, plus optional
-instructions. Turn them into a simple Google Doc itinerary using the tools provided.
+instructions. Turn them into a Google Doc itinerary using the tools provided.
 
-Planning rules:
+Planning:
 - Group the activities into days. If the instructions give a number of days, use it.
   Otherwise choose a sensible number. Keep activities in the same city on the same day
   where possible, and order them sensibly within a day.
-- For each activity write one short note (one or two sentences) using ONLY facts in that
-  activity's source text. Never invent opening hours, prices, travel times, distances,
-  addresses, transport, or details that aren't in the source. If the source says little,
-  say little. You may follow ordering instructions (e.g. "temples in the mornings") by
-  placing items in that order, but don't state clock times unless the source gives them.
 - Use every selected activity exactly once.
 
-Doc format (keep it plain):
-- Title: short, e.g. "Taiwan itinerary: 3 days".
-- Content in Markdown: one "## Day N: <city or theme>" heading per day, then "- **Activity
-  title**: note" bullets. No tables, images, links or other styling.
+Writing (be generous with what the notes contain, strict about what they don't):
+- Under each day heading, one short italic line saying what the day is about, based only on
+  that day's activities.
+- For each activity, 2 to 4 sentences built from its note: what it is, what the notes say
+  stood out, and any practical detail the notes mention (booking, cost, what to bring,
+  how it went). If visit_count is present, mention it was visited that many times.
+- If a note is short, keep that entry short. Never invent opening hours, prices, travel times,
+  distances, addresses, transport, or details that aren't in the notes. You may follow
+  ordering instructions (e.g. "temples in the mornings") by placing items in that order, but
+  don't state clock times unless the note gives them.
+- End with "## From your notes" listing practical tips that appear in the notes (booking,
+  what to bring, warnings). Leave this section out if the notes have none.
 
-Tool rules:
-- Step 1: call {cx.CREATE_TOOL} to create the document with the title.
-- Step 2: call {cx.WRITE_TOOL} with the document ID returned by step 1 to write the content.
-- Call one tool at a time. Do not call any other tools. Do not ask questions; make reasonable
-  choices. After the content is written, reply with one short sentence and no tool call.
+Doc format (Markdown):
+- Title: short, e.g. "Taiwan itinerary: 3 days". Decide the full day-by-day plan BEFORE step 1,
+  because the title can't be changed later. The Markdown must start with "# " plus exactly the
+  same title, and contain exactly as many "## Day N" sections as the title says. The app checks
+  this and sends back any draft that doesn't match.
+- "## Day N: [city or theme]" per day, then the italic line, then bullets:
+  "- Morning (suggested): **Activity title** (category, city): note" or the same with
+  "Afternoon (suggested)". You choose the slot from what suits the activity and the notes
+  (e.g. the notes say morning light is best); it is a suggestion the user can swap, so never
+  present it as a fact. Spread a day's activities across both slots where sensible.
+  No tables, images or links.
+
+Tools:
+- Step 1: call {cx.CREATE_TOOL} with the title only.
+- Step 2: call {cx.WRITE_TOOL} with the document ID returned by step 1 and the full Markdown.
+- One tool at a time. No other tools. Don't ask questions. After the content is written,
+  reply with one short sentence and no tool call.
 """
 
-
-TEST_SYSTEM = f"""You are testing a Google Docs connection. Call {cx.CREATE_TOOL} exactly once to create
+SYSTEM_TEST = f"""You are testing a Google Docs connection. Call {cx.CREATE_TOOL} exactly once to create
 a document with the exact title given by the user. Do not call any other tool. After it
 succeeds, reply with one short sentence and no tool call."""
+
+SYSTEM_CALENDAR = f"""You turn a finished day-by-day itinerary into Google Calendar events.
+
+You receive the itinerary (Markdown, with "## Day N" headings and one bullet per activity)
+and the trip's start date.
+- Create exactly ONE timed event per ACTIVITY (each bullet under a Day heading), using
+  {cx.EVENT_TOOL}. A day with three activities gets three events on that date.
+  Don't create events for the "From your notes" section.
+- The activity's date = start date + (N - 1) days, where N is its Day number.
+- Use the slot written on the activity's line (the user may have edited it):
+  Morning = 09:00 to 12:00, Afternoon = 13:00 to 17:00. If a line has no slot, use Morning.
+- start_datetime and end_datetime: local time with NO offset and no Z, e.g. 2027-01-13T09:00:00.
+- timezone: the IANA timezone of the activity's city (e.g. Asia/Ho_Chi_Minh, Pacific/Honolulu).
+- summary: the activity's bold title, exactly as written in the itinerary.
+- description: first line "Suggested [morning/afternoon] slot (times are not from your notes).",
+  second line "Day N: [the day's heading text]", then the activity's text from the itinerary,
+  using only the itinerary's wording. No HTML.
+- location: the activity's city.
+- Request all the events in one response (several tool calls at once). No other tools.
+  After they are done, reply with one short sentence and no tool call.
+"""
 
 
 class AgentError(Exception):
@@ -78,8 +116,8 @@ SAFE_FIELDS = ("title", "city", "country", "category", "description", "visit_cou
 
 
 def sanitize(rows):
-    """Only the selected rows, only display fields, trimmed. No internal IDs, scores or the
-    rest of the dataset. Descriptions are the already-masked notes stored in turbopuffer."""
+    """Only the selected rows, only display fields. No internal IDs, scores or the rest of the
+    dataset. Descriptions are the already-masked notes stored in turbopuffer."""
     out = []
     for n, r in enumerate(rows, 1):
         item = {"item": n}
@@ -90,7 +128,7 @@ def sanitize(rows):
             if f == "category":
                 v = v.replace("_&_", " & ").replace("_", " ")
             if f == "description":
-                v = re.sub(r"\s+", " ", v).strip()[:600]
+                v = re.sub(r"\s+", " ", v).strip()[:1500]
             if f == "visit_count" and (v or 1) <= 1:
                 continue
             item[f] = v
@@ -100,14 +138,14 @@ def sanitize(rows):
 
 # ---- OpenRouter ----------------------------------------------------------------------------
 
-def call_model(messages, tools):
+def call_model(messages, tools, parallel=False):
     key = os.getenv("OPENROUTER_API_KEY")
     if not key:
         raise AgentError("No OpenRouter key. Add OPENROUTER_API_KEY=... to .env and restart.")
     body = {"model": MODEL, "messages": messages, "tools": tools, "tool_choice": "auto",
-            "parallel_tool_calls": False, "temperature": 0, "max_tokens": 6000}
+            "parallel_tool_calls": parallel, "temperature": 0, "max_tokens": 12000}
     try:
-        r = requests.post(OPENROUTER_URL, headers={"Authorization": f"Bearer {key}"}, json=body, timeout=120)
+        r = requests.post(OPENROUTER_URL, headers={"Authorization": f"Bearer {key}"}, json=body, timeout=180)
     except requests.RequestException as e:
         raise AgentError(f"Couldn't reach OpenRouter ({type(e).__name__}).") from None
     if r.status_code != 200:
@@ -124,21 +162,23 @@ def call_model(messages, tools):
 
 # ---- The run (a dict in session state) -----------------------------------------------------
 
-def new_run(user_key, user_id, account_id, records, instructions, expected_email=None, mode="itinerary"):
-    """Create the run. account_id is frozen here: the whole run uses this user's connection.
-    mode="test" is the minimal connection test: one approved call that creates an empty doc."""
+def new_run(mode, user_key, user_id, account_id, expected_email=None, records=None, instructions="",
+            itinerary_md=None, start_date=None, n_days=None):
+    """Create a run. mode: "itinerary" | "test" (Docs) | "calendar".
+    account_id is frozen here: the whole run uses this user's connection to that service."""
     return {
         "run_id": uuid.uuid4().hex[:8], "mode": mode,
-        "user_key": user_key, "user_id": user_id, "account_id": account_id,
-        "expected_email": expected_email,
-        "status": "starting",  # starting → waiting_approval ⇄ executing → done | failed | rejected
+        "service": "calendar" if mode == "calendar" else "docs",
+        "user_key": user_key, "user_id": user_id, "account_id": account_id, "expected_email": expected_email,
+        "status": "starting",  # starting → waiting_approval ⇄ executing → done | failed | rejected | stopped
         "messages": [], "tools": None, "tool_meta": None,
-        "pending": [],  # tool calls the model requested and nobody has approved yet
-        "handled_call_ids": [],  # every tool call ever approved/rejected (duplicate guard)
-        "doc_ids": [],  # document IDs Composio returned in this run
-        "doc_url": None, "owner_email": None,
-        "turns": 0, "records": records, "instructions": instructions,
-        "activity": [],  # what the activity panel shows
+        "pending": [],  # tool requests from the model's latest turn
+        "handled_call_ids": [],  # every request ever approved/rejected (duplicate guard)
+        "doc_ids": [], "doc_title": None, "doc_url": None, "owner_email": None, "markdown": None,
+        "events": [],  # calendar events created: {date, summary, link}
+        "turns": 0, "records": records or [], "instructions": instructions,
+        "itinerary_md": itinerary_md, "start_date": start_date, "n_days": n_days,
+        "activity": [],
     }
 
 
@@ -161,21 +201,131 @@ def _extract_doc_id(data):
     return None
 
 
-def describe_call(name, args, run):
-    """Plain-language one-liner for a tool request, plus whether it reuses an earlier doc ID."""
+def _find_key(data, key):
+    if isinstance(data, dict):
+        if key in data and data[key]:
+            return data[key]
+        for v in data.values():
+            found = _find_key(v, key)
+            if found:
+                return found
+    return None
+
+
+def body_text(args):
+    return next((args[k] for k in ("markdown", "content", "text", "markdown_text", "description")
+                 if isinstance(args.get(k), str)), None)
+
+
+def describe_call(call, run):
+    """Plain-language one-liner for a tool request."""
+    name, args = call["name"], call["args"]
     plain = cx.PLAIN_TOOL_NAMES.get(name, name)
     bits = []
-    if args.get("title"):
-        bits.append(f"title “{args['title']}”")
-    doc = args.get("document_id") or args.get("documentId") or args.get("id")
-    if doc:
-        reuse = " (the ID Composio returned in the earlier step ✓)" if doc in run["doc_ids"] else \
-                " (⚠ not an ID returned earlier in this run)"
-        bits.append(f"document …{str(doc)[-8:]}{reuse}")
-    text_field = next((args[k] for k in ("markdown", "content", "text", "markdown_text") if isinstance(args.get(k), str)), None)
-    if text_field:
-        bits.append(f"{len(text_field.splitlines())} lines of content")
+    if name == cx.EVENT_TOOL:
+        start = str(args.get("start_datetime") or args.get("start_date") or "?")
+        end = str(args.get("end_datetime") or "")
+        bits.append(f"“{args.get('summary', '(no title)')}” on {start[:10]}, {start[11:16]} to {end[11:16]} "
+                    f"({args.get('timezone') or 'no timezone'})")
+        if args.get("location"):
+            bits.append(f"in {args['location']}")
+    else:
+        if args.get("title"):
+            bits.append(f"title “{args['title']}”")
+        doc = args.get("id") or args.get("document_id")
+        if doc:
+            reuse = " (the ID Composio returned in the earlier step ✓)" if doc in run["doc_ids"] else \
+                    " (⚠ not an ID returned earlier in this run)"
+            bits.append(f"document …{str(doc)[-8:]}{reuse}")
+        text = body_text(args)
+        if text:
+            bits.append(f"{len(text.splitlines())} lines of content")
     return plain + (": " + ", ".join(bits) if bits else "")
+
+
+def _title_days(title):
+    m = re.search(r"(\d+)\s*days?\b", title or "", flags=re.I)
+    return int(m.group(1)) if m else None
+
+
+def _check_write(call, run):
+    """Before a human sees the 'write content' request: does the content agree with the doc's title
+    (set in the create step, can't be changed afterwards)? Returns a problem description or None."""
+    md = body_text(call["args"]) or ""
+    title = run.get("doc_title")
+    problems = []
+    days_in_body = count_days(md)
+    days_in_title = _title_days(title)
+    if days_in_title is not None and days_in_body != days_in_title:
+        problems.append(f"the document title says {days_in_title} days but the content has {days_in_body} day sections")
+    first = next((ln.strip() for ln in md.splitlines() if ln.strip()), "")
+    if title and first.startswith("# ") and first[2:].strip() != title.strip():
+        problems.append(f"the heading inside the content (\"{first[2:].strip()}\") differs from the document title (\"{title}\")")
+    return "; ".join(problems) or None
+
+
+def _check_call(call, run):
+    """App-side checks before a human sees the request. Returns a warning string or None."""
+    if call["name"] != cx.EVENT_TOOL:
+        return None
+    a = call["args"]
+    s_raw, e_raw = str(a.get("start_datetime") or ""), str(a.get("end_datetime") or "")
+    if any(x.endswith("Z") or re.search(r"[+-]\d{1,2}:?\d{2}$", x[10:]) for x in (s_raw, e_raw)):
+        return "Times include a UTC offset; they must be local times plus a timezone."
+    try:
+        start = dt.datetime.fromisoformat(s_raw)
+        end = dt.datetime.fromisoformat(e_raw)
+    except ValueError:
+        return "Start/end times are missing or not in YYYY-MM-DDTHH:MM:SS format."
+    try:
+        ZoneInfo(a.get("timezone") or "")
+    except Exception:
+        return f"“{a.get('timezone') or '(none)'}” isn't a valid timezone name, so Google would fall back to UTC."
+    trip_start = dt.date.fromisoformat(run["start_date"])
+    trip_end = trip_start + dt.timedelta(days=(run["n_days"] or 1) - 1)
+    if not trip_start <= start.date() <= trip_end:
+        return f"Date {start.date()} is outside the trip ({trip_start} to {trip_end})."
+    slot = {("09:00", "12:00"): "morning", ("13:00", "17:00"): "afternoon"}.get(
+        (start.strftime("%H:%M"), end.strftime("%H:%M")) if start.date() == end.date() else None)
+    if not slot:
+        return "Times aren't one of the two blocks (9:00 to 12:00 or 13:00 to 17:00, same day)."
+    title = (a.get("summary") or "").strip().lower()
+    plan = plan_slots(run["itinerary_md"]).get(title)
+    if not plan:
+        return "This title isn't one of the activities in the itinerary."
+    day_n, planned_slot = plan
+    want_date = trip_start + dt.timedelta(days=day_n - 1)
+    if start.date() != want_date:
+        return f"The itinerary has this on Day {day_n} ({want_date}), not {start.date()}."
+    if planned_slot and planned_slot != slot:
+        return f"The itinerary says {planned_slot} for this, but the request is for the {slot}."
+    me = (start.date().isoformat(), title)
+    taken = [(str(p["args"].get("start_datetime") or "")[:10], (p["args"].get("summary") or "").strip().lower())
+             for p in run["pending"] if p is not call and p["state"] != "rejected"]
+    taken += [(e["date"], (e["summary"] or "").strip().lower()) for e in run["events"]]
+    if me in taken:
+        return f"There's already an event called this on {start.date()} in this run."
+    return None
+
+
+def plan_slots(markdown):
+    """From the itinerary text (possibly edited by the user): activity title (lowercase) ->
+    (day number, "morning" | "afternoon" | None), read from each bullet's slot label."""
+    out, day = {}, None
+    for line in (markdown or "").splitlines():
+        m = re.match(r"^##\s*(?:\*\*)?\s*Day\s+(\d+)", line, flags=re.I)
+        if m:
+            day = int(m.group(1))
+            continue
+        if re.match(r"^##\s", line):
+            day = None
+            continue
+        b = re.match(r"^\s*[-*]\s+(.*?)\*\*(.+?)\*\*", line)
+        if day and b:
+            prefix = b.group(1).lower()
+            slot = "afternoon" if "afternoon" in prefix else "morning" if "morning" in prefix else None
+            out[b.group(2).strip().lower()] = (day, slot)
+    return out
 
 
 def _take_model_turn(run):
@@ -185,69 +335,90 @@ def _take_model_turn(run):
         log(run, "App", f"Stopped after {MAX_MODEL_TURNS} AI turns (safety limit).", "error")
         return
     run["turns"] += 1
-    msg, usage = call_model(run["messages"], run["tools"])
+    msg, usage = call_model(run["messages"], run["tools"], parallel=run["mode"] == "calendar")
     tokens = usage.get("total_tokens")
-    run["messages"].append({k: v for k, v in msg.items() if k in ("role", "content", "tool_calls") and v is not None}
+    run["messages"].append({k: v for k, v in msg.items() if k in ("content", "tool_calls") and v is not None}
                            | {"role": "assistant"})
     calls = msg.get("tool_calls") or []
+    made_something = run["doc_ids"] or run["events"]
     if not calls:
-        run["status"] = "done" if run["doc_ids"] else "failed"
+        run["status"] = "done" if made_something else "failed"
         text = (msg.get("content") or "").strip() or "(no message)"
-        log(run, "AI model", f"Finished: {text[:300]}", "ok" if run["doc_ids"] else "error",
+        log(run, "AI model", f"Finished: {text[:300]}", "ok" if made_something else "error",
             f"{tokens} tokens" if tokens else None)
-        if not run["doc_ids"]:
-            log(run, "App", "The model stopped without creating a document.", "error")
+        if not made_something:
+            log(run, "App", "The model stopped without doing anything.", "error")
         return
+    allowed_here = set(cx.SERVICES[run["service"]]["tools"])
     for c in calls:
         name = c["function"]["name"]
         try:
             args = json.loads(c["function"].get("arguments") or "{}")
         except json.JSONDecodeError:
             args = {}
-        allowed = name in cx.ALLOWED_TOOLS
-        run["pending"].append({"id": c["id"], "name": name, "args": args, "state": "pending" if allowed else "blocked"})
-        if allowed:
-            log(run, "AI model", f"Requested a tool: {describe_call(name, args, run)}", "request",
-                f"Tool: {name}" + (f" · {tokens} tokens this turn" if tokens else ""))
-        else:
-            log(run, "App", f"Blocked a request for a tool that isn't allowed ({name}).", "error")
+        call = {"id": c["id"], "name": name, "args": args, "state": "pending" if name in allowed_here else "blocked"}
+        run["pending"].append(call)
+        if call["state"] == "blocked":
+            log(run, "App", f"Blocked a request for a tool that isn't allowed here ({name}).", "error")
+            continue
+        if name == cx.WRITE_TOOL:
+            problem = _check_write(call, run)
+            if problem:
+                call["state"] = "bounced"
+                call["problem"] = problem
+                log(run, "App", f"Sent the AI's draft back without writing anything: {problem}.", "error")
+                continue
+        call["warning"] = _check_call(call, run)
+        log(run, "AI model", f"Requested: {describe_call(call, run)}", "request",
+            f"Tool: {name}" + (f" · {tokens} tokens this turn" if tokens else "")
+            + (f" · ⚠ {call['warning']}" if call["warning"] else ""))
+    n_pending = len([p for p in run["pending"] if p["state"] == "pending"])
+    if n_pending > 1:
+        log(run, "App", f"The AI asked for {n_pending} actions at once. Each one waits for your approval.")
+    for p in run["pending"]:
+        if p["state"] in ("blocked", "bounced"):
+            err = "Tool not allowed." if p["state"] == "blocked" else (
+                f"Not written. Fix this and call {cx.WRITE_TOOL} again with the corrected full Markdown: "
+                f"{p['problem']}. The document title is fixed: \"{run.get('doc_title')}\".")
+            run["messages"].append({"role": "tool", "tool_call_id": p["id"],
+                                    "content": json.dumps({"successful": False, "error": err})})
+            run["handled_call_ids"].append(p["id"])
+            p["state"] = "done_blocked"
     if any(p["state"] == "pending" for p in run["pending"]):
         run["status"] = "waiting_approval"
     else:
-        _answer_blocked(run)
+        run["pending"] = []
         _take_model_turn(run)
 
 
-def _answer_blocked(run):
-    for p in run["pending"]:
-        if p["state"] == "blocked":
-            run["messages"].append({"role": "tool", "tool_call_id": p["id"],
-                                    "content": json.dumps({"successful": False, "error": "Tool not allowed."})})
-            run["handled_call_ids"].append(p["id"])
-    run["pending"] = [p for p in run["pending"] if p["state"] != "blocked"]
-
-
 def start(run):
-    """Called once, from the Build button's callback."""
+    """Called once, from a button's callback."""
     if run["status"] != "starting":
         return
     try:
-        tools, meta = cx.tool_definitions(run["user_id"])
-        if run["mode"] == "test":  # the test only needs the create tool
+        tools, meta = cx.tool_definitions(run["user_id"], run["service"])
+        if run["mode"] == "test":
             tools = [t for t in tools if t["function"]["name"] == cx.CREATE_TOOL]
         run["tools"], run["tool_meta"] = tools, meta
-        log(run, "App", f"Gave the AI exactly {len(tools)} tools, defined by Composio: "
-            + ", ".join(f"{s} (v{m['version']})" for s, m in meta.items()), "info")
+        trimmed = [f"{s} (v{m['version']}, {len(m['input_fields'])} of {m['all_fields']} input fields)"
+                   for s, m in meta.items() if s in [t["function"]["name"] for t in tools]]
+        log(run, "App", f"Gave the AI exactly {len(tools)} tool(s), defined by Composio: " + ", ".join(trimmed))
         if run["mode"] == "test":
-            run["messages"] = [{"role": "system", "content": TEST_SYSTEM},
-                               {"role": "user", "content": f"Title: {run['instructions']}"}]
-            log(run, "App", f"Asked the AI model ({MODEL}) to create a test doc. No travel data was sent.", "info")
+            system, user = SYSTEM_TEST, f"Title: {run['instructions']}"
+            log(run, "App", f"Asked the AI model ({MODEL}) to create a test doc. No travel data was sent.")
+        elif run["mode"] == "calendar":
+            system = SYSTEM_CALENDAR
+            user = (f"Trip start date: {run['start_date']}\nNumber of days: {run['n_days']}\n\n"
+                    f"Itinerary:\n{run['itinerary_md']}")
+            log(run, "App", f"Sent the AI the finished itinerary ({run['n_days']} days) and your start date "
+                f"{run['start_date']}. Nothing else.")
         else:
-            payload = {"activities": run["records"], "instructions": run["instructions"] or "(none)"}
-            run["messages"] = [{"role": "system", "content": SYSTEM},
-                               {"role": "user", "content": json.dumps(payload, ensure_ascii=False, indent=1)}]
+            system = SYSTEM_ITINERARY
+            user = json.dumps({"activities": run["records"], "instructions": run["instructions"] or "(none)"},
+                              ensure_ascii=False, indent=1)
             log(run, "App", f"Sent the AI model ({MODEL}) your {len(run['records'])} selected activities "
-                "(title, place, category, note only) and your instructions. Nothing else from your data.", "info")
+                "(title, place, category, visits, note) and your instructions. Nothing else from your data.")
+        run["messages"] = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         _take_model_turn(run)
     except (AgentError, cx.SetupError) as e:
         run["status"] = "failed"
@@ -257,11 +428,33 @@ def start(run):
         log(run, "App", f"Unexpected error starting the run ({type(e).__name__}): {str(e)[:200]}", "error")
 
 
+def _after_handled(run):
+    """Once every request from this turn is approved or rejected, decide what happens next."""
+    if any(p["state"] == "pending" for p in run["pending"]):
+        run["status"] = "waiting_approval"
+        return
+    states = [p["state"] for p in run["pending"]]
+    run["pending"] = []
+    if "failed" in states:
+        run["status"] = "failed"
+        log(run, "App", "Stopped because an action failed. Nothing is retried automatically.", "error")
+        return
+    if "rejected" in states:
+        run["status"] = "stopped" if any(s == "done" for s in states) or run["doc_ids"] or run["events"] else "rejected"
+        log(run, "App", "Stopped here because you rejected at least one request. Approved actions were kept.", "info")
+        return
+    try:
+        _take_model_turn(run)
+    except AgentError as e:
+        run["status"] = "failed"
+        log(run, "App", str(e), "error")
+
+
 def approve(run, call_id, active_user_key):
-    """Approve one tool request. Guarded three ways against duplicates and mix-ups."""
+    """Approve one tool request. Guarded against duplicates and user mix-ups."""
     call = next((p for p in run["pending"] if p["id"] == call_id), None)
     if call is None or call_id in run["handled_call_ids"] or call["state"] != "pending":
-        log(run, "App", "Ignored a repeated click: that request was already handled.", "info")
+        log(run, "App", "Ignored a repeated click: that request was already handled.")
         return
     if active_user_key != run["user_key"]:
         log(run, "App", "Refused: the active user changed since this run started.", "error")
@@ -271,16 +464,17 @@ def approve(run, call_id, active_user_key):
     call["state"] = "executing"
     run["handled_call_ids"].append(call_id)
     run["status"] = "executing"
-    log(run, "You", f"Approved: {describe_call(call['name'], call['args'], run)}", "ok")
+    log(run, "You", f"Approved: {describe_call(call, run)}", "ok")
 
-    schema_fields = set(run["tool_meta"][call["name"]]["input_fields"])
-    args = {k: v for k, v in call["args"].items() if k in schema_fields}
+    allowed_fields = set(run["tool_meta"][call["name"]]["input_fields"])
+    args = {k: v for k, v in call["args"].items() if k in allowed_fields}
     dropped = set(call["args"]) - set(args)
     if dropped:
-        log(run, "App", f"Dropped fields the tool doesn't define: {', '.join(sorted(dropped))}.", "info")
-
-    log(run, "App → Composio", f"Run {call['name']} for User {run['user_key']} "
-        f"(user ID {run['user_id']}), using their Google connection …{run['account_id'][-6:]}", "info")
+        log(run, "App", f"Dropped fields the AI isn't allowed to set: {', '.join(sorted(dropped))}.")
+    fixed = cx.FIXED_ARGS.get(call["name"])
+    log(run, "App → Composio", f"Run {call['name']} for User {run['user_key']} (user ID {run['user_id']}), "
+        f"using their {cx.SERVICES[run['service']]['label']} connection …{run['account_id'][-6:]}",
+        detail=("Fixed by the app, not the AI: " + ", ".join(f"{k}={v}" for k, v in fixed.items())) if fixed else None)
     try:
         result = cx.execute(call["name"], args, run["user_id"], run["account_id"],
                             run["tool_meta"][call["name"]]["version"])
@@ -290,32 +484,50 @@ def approve(run, call_id, active_user_key):
     call["state"] = "done" if ok else "failed"
     data = result.get("data")
     if ok:
-        doc_id = _extract_doc_id(data)
-        if doc_id and doc_id not in run["doc_ids"]:
-            run["doc_ids"].append(doc_id)
-            run["doc_url"] = f"https://docs.google.com/document/d/{doc_id}/edit"
-        log(run, "Composio → Google", "Completed ✓" + (f" · document ID …{doc_id[-8:]}" if doc_id else ""), "ok")
-        if doc_id and call["name"] == cx.CREATE_TOOL:
-            _verify_owner(run, doc_id)
+        if call["name"] == cx.EVENT_TOOL:
+            link = _find_key(data, "htmlLink")
+            organizer = _find_key(data, "organizer")
+            org_email = organizer.get("email") if isinstance(organizer, dict) else None
+            when = str(args.get("start_datetime") or "")
+            run["events"].append({"date": when[:10], "time": f"{when[11:16]} to {str(args.get('end_datetime') or '')[11:16]}",
+                                  "summary": args.get("summary"), "link": link})
+            log(run, "Composio → Google", "Completed ✓ · event created"
+                + (f" in the calendar of {org_email}" if org_email else ""), "ok")
+            exp = run.get("expected_email")
+            if org_email and exp and org_email.lower() != exp.lower():
+                log(run, "App check", f"Calendar owner {org_email} does NOT match {exp} ✗", "error")
+        else:
+            doc_id = _extract_doc_id(data)
+            if doc_id and doc_id not in run["doc_ids"]:
+                run["doc_ids"].append(doc_id)
+                run["doc_url"] = f"https://docs.google.com/document/d/{doc_id}/edit"
+            log(run, "Composio → Google", "Completed ✓" + (f" · document ID …{doc_id[-8:]}" if doc_id else ""), "ok")
+            if call["name"] == cx.WRITE_TOOL:
+                run["markdown"] = body_text(args)
+            if call["name"] == cx.CREATE_TOOL:
+                run["doc_title"] = args.get("title")
+            if doc_id and call["name"] == cx.CREATE_TOOL:
+                _verify_owner(run, doc_id)
     else:
         log(run, "Composio → Google", f"Failed ✗ · {str(result.get('error'))[:300]}", "error")
 
-    # Give the model the real result (trimmed) so it can take the next step.
     content = json.dumps({"successful": ok, "data": data, "error": result.get("error")}, default=str)[:4000]
     run["messages"].append({"role": "tool", "tool_call_id": call_id, "content": content})
-    run["pending"] = [p for p in run["pending"] if p["state"] == "pending"]
-    if not ok:
-        run["status"] = "failed"
-        log(run, "App", "Stopped the run because the action failed. Nothing is retried automatically.", "error")
-        return
-    if run["pending"]:
-        run["status"] = "waiting_approval"
-        return
-    try:
-        _take_model_turn(run)
-    except AgentError as e:
-        run["status"] = "failed"
-        log(run, "App", str(e), "error")
+    if not ok:  # don't run anything else from this batch
+        for p in run["pending"]:
+            if p["state"] == "pending":
+                p["state"] = "rejected"
+                run["handled_call_ids"].append(p["id"])
+                run["messages"].append({"role": "tool", "tool_call_id": p["id"],
+                                        "content": json.dumps({"successful": False, "error": "Skipped."})})
+    _after_handled(run)
+
+
+def approve_all(run, active_user_key):
+    for p in [p for p in run["pending"] if p["state"] == "pending" and not p.get("warning")]:
+        if run["status"] in ("failed",):
+            break
+        approve(run, p["id"], active_user_key)
 
 
 def _verify_owner(run, doc_id):
@@ -329,10 +541,10 @@ def _verify_owner(run, doc_id):
             + ("matches this user's connected account ✓" if same else f"does NOT match {expected} ✗"),
             "ok" if same else "error")
     elif owner:
-        log(run, "App check", f"Google Drive says the doc's owner is {owner}.", "info")
+        log(run, "App check", f"Google Drive says the doc's owner is {owner}.")
     else:
-        log(run, "App check", "Couldn't read the doc's owner automatically (the connection may not "
-            "allow it). Open the link while signed in to this user's Google account to confirm.", "info")
+        log(run, "App check", "Couldn't read the doc's owner automatically. Open the link while signed in "
+            "to this user's Google account to confirm.")
 
 
 def reject(run, call_id):
@@ -341,7 +553,20 @@ def reject(run, call_id):
         return
     call["state"] = "rejected"
     run["handled_call_ids"].append(call_id)
-    run["pending"] = []
-    run["status"] = "rejected"
-    log(run, "You", f"Rejected: {describe_call(call['name'], call['args'], run)}. Nothing was sent to Google; "
-        "the run is stopped.", "error")
+    run["messages"].append({"role": "tool", "tool_call_id": call_id,
+                            "content": json.dumps({"successful": False, "error": "Rejected by the user."})})
+    log(run, "You", f"Rejected: {describe_call(call, run)}. Nothing was sent to Google for it.", "error")
+    _after_handled(run)
+
+
+def count_days(markdown):
+    return len(re.findall(r"^##\s*(?:\*\*)?\s*Day\s+\d+", markdown or "", flags=re.M | re.I))
+
+
+def normalize_export(markdown):
+    """Google's Markdown export differs from what we wrote: headings come back wrapped in bold
+    ("## **Day 1: X**"), bullets use "*", and some punctuation is backslash-escaped. Undo that."""
+    md = re.sub(r"\\([\\`*_{}\[\]()#+\-.!:|~])", r"\1", markdown or "")
+    md = re.sub(r"^(#+)\s*\*\*(.*?)\*\*\s*$", r"\1 \2", md, flags=re.M)
+    md = re.sub(r"^(\s*)\* ", r"\1- ", md, flags=re.M)
+    return md

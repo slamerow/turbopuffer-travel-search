@@ -1,18 +1,24 @@
 """Streamlit UI: one search box, optional filters, three methods side by side.
+On the composio-itinerary branch: add results to an itinerary, and an AI agent turns them into
+a Google Doc and Google Calendar events through Composio (see itinerary/README.md).
 
 Run:  uv run streamlit run app.py   (or double-click "Travel Search.command")
 """
 
 import json
+import sys
 from pathlib import Path
 
 import streamlit as st
 
-from prepare_data import PRIVATE_DIR
-from results_writer import save_results
-from rewrite import LOW_CONFIDENCE, MODEL as REWRITE_MODEL, RewriteError, is_low_confidence, rewrite_query
-from search import DEFAULT_HYBRID, TUNED_HYBRID, ai_judged, build_filters, search_all
-from tpuf_client import NAMESPACE, REGION
+sys.path.insert(0, str(Path(__file__).resolve().parent / "itinerary"))
+
+import itinerary_ui as iu  # noqa: E402
+from prepare_data import PRIVATE_DIR  # noqa: E402
+from results_writer import save_results  # noqa: E402
+from rewrite import LOW_CONFIDENCE, MODEL as REWRITE_MODEL, RewriteError, is_low_confidence, rewrite_query  # noqa: E402,F401
+from search import DEFAULT_HYBRID, TUNED_HYBRID, ai_judged, build_filters, search_all  # noqa: E402
+from tpuf_client import NAMESPACE, REGION  # noqa: E402
 
 st.set_page_config(page_title="Travel search · turbopuffer", page_icon="🔎", layout="wide")
 
@@ -55,11 +61,24 @@ def filter_options():
             sorted({d["category"] for d in docs}))
 
 
+# Cached so that clicking "Add to itinerary" or "Approve" (each click reruns the page) doesn't
+# search again or pay for another AI rerank. Same search + same settings = same results for 15 min.
+@st.cache_data(ttl=900, show_spinner=False)
+def cached_search(query, country, city, category, k, group, tuned):
+    return search_all(query, country=country, city=city, category=category, k=k, group=group,
+                      config=TUNED_HYBRID if tuned else DEFAULT_HYBRID)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def cached_judged(query, country, city, category, k, group):
+    return ai_judged(query, build_filters(country, city, category), k=k, group=group)
+
+
 def esc(text):
     return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def render_grid(results, group):
+def render_grid(results, group, prefix="main"):
     cols = st.columns(len(results), gap="medium")
     for col, (method, res) in zip(cols, results.items()):
         name, blurb = METHODS[method]
@@ -84,6 +103,7 @@ def render_grid(results, group):
                            if group and (row.get('visit_count') or 1) > 1 else "") +
                         f"<div class='desc'>{esc(desc)}</div>",
                         unsafe_allow_html=True)
+                    iu.add_button(row, f"{prefix}_{method}")
             if res.latency_ms is not None:
                 st.markdown(f"<div class='timing'>⏱ {res.latency_ms:.0f} ms round trip · cache {res.cache or 'unknown'}"
                             f" · {REGION}</div>", unsafe_allow_html=True)
@@ -93,7 +113,10 @@ def render_grid(results, group):
 # ---- Header ----------------------------------------------------------------
 st.title("🔎 Travel search")
 st.markdown("Search 276 activities from a five-month trip three different ways and compare the results "
-            "side by side. Built on [turbopuffer](https://turbopuffer.com).")
+            "side by side. Built on [turbopuffer](https://turbopuffer.com). Add results to an itinerary, and an "
+            "AI agent writes it to Google Docs and Calendar through [Composio](https://composio.dev), "
+            "after you approve each step.")
+iu.user_bar()
 
 countries, cities, categories = filter_options()
 tab_search, tab_score = st.tabs(["🔎 Search", "📊 Scorecard"])
@@ -113,10 +136,11 @@ with tab_search:
                           label_visibility="collapsed")
 
     with st.expander("Filters", expanded=False):
-        c1, c2, c3 = st.columns(3)
+        c1, c2, c3, c4 = st.columns(4)
         country = c1.selectbox("Country", ["Any"] + countries)
         city = c2.selectbox("City", ["Any"] + cities)
         category = c3.selectbox("Category", ["Any"] + categories, format_func=lambda c: c if c == "Any" else pretty(c))
+        k_base = c4.select_slider("Results per column", options=[5, 10, 15, 20], value=10)
         group = st.toggle("Group repeat visits (show each place once)", value=True,
                           help="Some places were visited several times. Grouped, each place appears once "
                                "with a 'visited N times' tag.")
@@ -127,42 +151,61 @@ with tab_search:
         save = st.checkbox("Also save these results to a shareable file (results/ folder)")
 
     # ---- Results ---------------------------------------------------------------
+    # "Show more": adds 10 results per click to each column (up to 50). Resets for a new search.
+    if st.session_state.get("more_for") != query:
+        st.session_state.more_for, st.session_state.more = query, 0
+    k = min(k_base + st.session_state.more, 50)
+    K_JUDGED_MAX = 20  # the AI rerank column stays capped: it re-reads every candidate each time
+
     if query:
         pick = lambda v: None if v == "Any" else v
         filters = {"country": pick(country), "city": pick(city), "category": pick(category)}
-        active = ", ".join(v if k != "category" else pretty(v) for k, v in filters.items() if v)
+        active = ", ".join(v if k_ != "category" else pretty(v) for k_, v in filters.items() if v)
         if active:
             st.caption(f"Filtered to: {active}")
 
+        # ---- Sharpen with AI: REPLACES the results below (one table), and shows the rewritten wording ----
+        search_text = query
+        if st.session_state.get("sharpen_for") == query:
+            try:
+                with st.spinner("Asking the AI to sharpen the question…"):
+                    rewritten = st.session_state.get("sharpened", {}).get(query) or rewrite_query(query)
+                    st.session_state.setdefault("sharpened", {})[query] = rewritten
+                search_text = rewritten
+                st.info(f"✨ **Showing results for the AI-sharpened search:** “{rewritten}”\n\n"
+                        f"Your words were: “{query}”. The AI ({REWRITE_MODEL} via OpenRouter) saw only your "
+                        "words, never the trip data. Items you added to the itinerary stay added.")
+                st.button("↩ Back to my original wording", key="unsharpen",
+                          on_click=lambda: st.session_state.update(sharpen_for=None))
+            except RewriteError as e:
+                st.warning(f"Couldn't sharpen it: {e}. Showing results for your original words.")
+        else:
+            st.button("✨ Sharpen this search with AI", key="sharpen",
+                      help="Sends only your search words to a small AI model, which rewrites them into a "
+                           "concrete description. The results below are then replaced by a new search.",
+                      on_click=lambda q=query: st.session_state.update(sharpen_for=q))
+
         with st.spinner("Searching…"):
-            results = search_all(query, **filters, group=group,
-                                     config=TUNED_HYBRID if tuned else DEFAULT_HYBRID)
+            results = dict(cached_search(search_text, filters["country"], filters["city"], filters["category"],
+                                         k, group, tuned))
 
         if judged:
             with st.spinner("Reranking…"):
-                results["ai_judged"] = ai_judged(query, build_filters(**filters), group=group)
+                results["ai_judged"] = cached_judged(search_text, filters["country"], filters["city"],
+                                                     filters["category"], K_JUDGED_MAX, group)
+                # Always the same request (top 20), so "Show more" reveals more of ONE AI ranking
+                # instead of asking the AI again (which could reshuffle the top).
+                results["ai_judged"].rows = results["ai_judged"].rows[:k]
         render_grid(results, group)
-
-        # ---- v2: query rewriting when semantic search isn't confident ----------
-        low = False  # v3: the ⭐ Reranked column handles vague searches better; rewrite is on-demand only
-        force = st.button("✨ Sharpen this search with AI", help="Sends only your search words to a small AI "
-                          "model, which rewrites them into a concrete description. turbopuffer then searches again.")
-        if low or force:
-            best = results["semantic"].rows[0]["score"] if results["semantic"].rows else None
-            reason = (f"Semantic search wasn't confident (best match distance {best:.2f}, above {LOW_CONFIDENCE})."
-                      if low and best is not None else "You asked to sharpen this search.")
-            try:
-                with st.spinner("Asking the AI to sharpen the question…"):
-                    rewritten = rewrite_query(query)
-                st.markdown(f"### ✨ AI-sharpened search\n{reason} The AI only saw your words, never the trip data. "
-                            f"It rewrote them as:\n\n> **{esc(rewritten)}**")
-                with st.spinner("Searching again…"):
-                    results2 = search_all(rewritten, **filters, group=group,
-                                          config=TUNED_HYBRID if tuned else DEFAULT_HYBRID)
-                render_grid(results2, group)
-                st.caption(f"Rewrite model: {REWRITE_MODEL} via OpenRouter.")
-            except RewriteError as e:
-                st.warning(f"{reason} Couldn't sharpen it: {e}")
+        if k < 50:
+            st.button(f"⬇ Show more results (10 more per column, now {k})", key="show_more",
+                      on_click=lambda: st.session_state.update(more=st.session_state.more + 10))
+        else:
+            st.caption("Showing the maximum of 50 per column.")
+        if tuned and k > 10:
+            st.caption("The tuned Hybrid blends each method's top 10, so its column stops growing at about 20.")
+        if judged and k > K_JUDGED_MAX:
+            st.caption(f"The ⭐ Reranked column stays at its top {K_JUDGED_MAX}; the other columns show {k}.")
 
         st.divider()
         st.caption("How to read scores: they aren't comparable across columns. Keyword: higher is better. "
@@ -173,6 +216,8 @@ with tab_search:
             st.success(f"Saved to {path}")
     else:
         st.info("Type a search above, or click one of the examples.")
+
+    iu.panel()
 
 with tab_score:
     path = Path(__file__).parent / "results" / "scorecard.json"

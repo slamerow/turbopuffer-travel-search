@@ -3,10 +3,13 @@
 Plain-language map of what this file does:
 - USERS: the two simulated customers of "my app" (User A and User B). Each has a fixed,
   made-up application user ID. Composio files every Google connection under that ID.
+- SERVICES: the two Google services the agent can use (Docs, Calendar). Each has its own
+  "auth config" in Composio (the app-wide recipe: which Google app, which permissions, which
+  tools may run), and each user connects each service separately.
 - Google connection (managed auth): ask Composio for a sign-in link for a user, check whether
   that user has an active connection, read which Google account it is, and disconnect it.
-- Tools: fetch the Google Docs tool definitions (name, description, input fields) from Composio
-  so the AI model can request them, and run an approved request for the ACTIVE user only.
+- Tools: fetch the tool definitions from Composio so the AI model can request them, trimmed to
+  the fields the job needs, and run an approved request for the ACTIVE user only.
 
 What this file never does: see, store or print Google passwords or tokens. Composio keeps the
 tokens; this app only ever holds a connection ID (like "ca_abc123"), which is a label, not a key.
@@ -22,21 +25,45 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-TOOLKIT = "googledocs"
+CREATE_TOOL = "GOOGLEDOCS_CREATE_DOCUMENT"
+WRITE_TOOL = "GOOGLEDOCS_UPDATE_DOCUMENT_MARKDOWN"
+EVENT_TOOL = "GOOGLECALENDAR_CREATE_EVENT"
 
-# The ONLY tools the AI model is shown. Chosen after reading their schemas (see check_setup.py):
-#  - CREATE: makes a new, empty-ish doc with a title and returns its document ID.
-#  - WRITE: writes Markdown (headings, bullets) into an existing doc, identified by that ID.
-# Two separate steps on purpose: it shows how the agent carries the ID from step 1 into step 2.
-CREATE_TOOL = os.getenv("ITINERARY_CREATE_TOOL", "GOOGLEDOCS_CREATE_DOCUMENT")
-WRITE_TOOL = os.getenv("ITINERARY_WRITE_TOOL", "GOOGLEDOCS_UPDATE_DOCUMENT_MARKDOWN")
-ALLOWED_TOOLS = [CREATE_TOOL, WRITE_TOOL]
+SERVICES = {
+    "docs": {
+        "label": "Google Docs", "toolkit": "googledocs", "auth_config_name": "itinerary-demo-googledocs",
+        # Composio's default for its managed Google Docs app (Eli chose to keep it).
+        "scopes": ["https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/documents",
+                   "https://www.googleapis.com/auth/userinfo.email"],
+        "tools": [CREATE_TOOL, WRITE_TOOL],
+    },
+    "calendar": {
+        "label": "Google Calendar", "toolkit": "googlecalendar", "auth_config_name": "itinerary-demo-googlecalendar",
+        # Composio's default for its managed Google Calendar app (the only two it offers).
+        "scopes": ["https://www.googleapis.com/auth/calendar", "https://www.googleapis.com/auth/calendar.events"],
+        "tools": [EVENT_TOOL],
+    },
+}
+ALLOWED_TOOLS = [t for s in SERVICES.values() for t in s["tools"]]
+SERVICE_OF_TOOL = {t: k for k, s in SERVICES.items() for t in s["tools"]}
+
+# Field-level trimming. The calendar tool has ~30 inputs (attendees, recurrence, Meet links,
+# sharing...). The AI is shown only the fields it needs; the app fixes the risky ones itself.
+MODEL_FIELDS = {
+    # Timed blocks only: start/end as naive local times plus an IANA timezone (checked by the app).
+    EVENT_TOOL: ["summary", "description", "start_datetime", "end_datetime", "timezone", "location"],
+}
+FIXED_ARGS = {
+    # create_meeting_room defaults to True in Composio's tool: every event would get a Meet link.
+    # exclude_organizer defaults to False: Composio adds the organizer as a guest, so Google shows
+    # them an invitation to accept ("needsAction") instead of a plain event on their own calendar.
+    EVENT_TOOL: {"create_meeting_room": False, "exclude_organizer": True, "calendar_id": "primary", "send_updates": "none"},
+}
 
 PLAIN_TOOL_NAMES = {
-    "GOOGLEDOCS_CREATE_DOCUMENT": "Create a new Google Doc",
-    "GOOGLEDOCS_CREATE_DOCUMENT_MARKDOWN": "Create a new Google Doc with formatted content",
-    "GOOGLEDOCS_UPDATE_DOCUMENT_MARKDOWN": "Write formatted content into an existing Google Doc",
-    "GOOGLEDOCS_INSERT_TEXT_ACTION": "Insert text into an existing Google Doc",
+    CREATE_TOOL: "Create a new Google Doc",
+    WRITE_TOOL: "Write formatted content into an existing Google Doc",
+    EVENT_TOOL: "Create a Google Calendar event",
 }
 
 # Two simulated customers. The IDs are what a real product would use for its own user records
@@ -49,7 +76,7 @@ USERS = {
 
 
 class SetupError(Exception):
-    """Something is missing (a key, the Google Docs auth config). Message is safe to show."""
+    """Something is missing (a key, an auth config). Message is safe to show."""
 
 
 _client = None
@@ -67,81 +94,70 @@ def client():
     return _client
 
 
-# ---- Auth config: "how this app connects to Google" (one for all users) -------------------
+# ---- Auth configs: "how this app connects to each Google service" (one per service) -------
 
-AUTH_CONFIG_NAME = "itinerary-demo-googledocs"
-SCOPE_SETS = {
-    # Composio's managed Google app offers exactly these three (checked Dec 2026).
-    "default": ["https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/documents",
-                "https://www.googleapis.com/auth/userinfo.email"],
-    # Narrower alternative (not used; Eli chose the default): no Drive. Docs (all docs in the account) + the user's email address.
-    "narrow": ["https://www.googleapis.com/auth/documents", "https://www.googleapis.com/auth/userinfo.email"],
-}
+_auth_config_ids = {}
 
 
-def find_auth_config(create_if_missing=False):
-    """Return the ID of this demo's Google Docs auth config.
+def find_auth_config(service="docs", create_if_missing=True):
+    """Return the ID of this demo's auth config for a service, creating it the first time.
 
-    An auth config is the app-wide recipe for connecting to Google Docs: which OAuth app and
+    An auth config is the app-wide recipe for connecting to a service: which OAuth app and
     which permissions (scopes). It's set up once by the developer; every user's connection hangs
-    off it. We use Composio's managed OAuth app, so we never register our own app with Google.
+    off it. We use Composio's managed OAuth apps, so we never register our own app with Google.
     """
-    pinned = os.getenv("COMPOSIO_GOOGLEDOCS_AUTH_CONFIG_ID")
-    if pinned:
-        return pinned
-    items = client().auth_configs.list(toolkit_slug=TOOLKIT).items
-    mine = [a for a in items if a.name == AUTH_CONFIG_NAME and getattr(a, "status", "ENABLED") != "DISABLED"]
+    if service in _auth_config_ids:
+        return _auth_config_ids[service]
+    s = SERVICES[service]
+    items = client().auth_configs.list(toolkit_slug=s["toolkit"]).items
+    mine = [a for a in items if a.name == s["auth_config_name"] and getattr(a, "status", "ENABLED") != "DISABLED"]
     if mine:
-        return mine[0].id
-    if not create_if_missing:
-        raise SetupError("This demo's Google Docs auth config doesn't exist yet. "
-                         "Run: uv run python itinerary/setup_auth_config.py")
-    return ensure_auth_config(os.getenv("ITINERARY_SCOPES", "default"))
+        ac = mine[0].id
+    elif create_if_missing:
+        ac = ensure_auth_config(service)
+    else:
+        raise SetupError(f"This demo's {s['label']} auth config doesn't exist yet.")
+    _auth_config_ids[service] = ac
+    return ac
 
 
-def ensure_auth_config(scope_set="default"):
-    """Create (or update) the demo's auth config with:
-    - the chosen Google permissions (scopes), and
-    - a Composio-side allow-list: Composio will refuse to run any tool except ALLOWED_TOOLS
-      for connections made through this config, whatever the app or the AI asks for.
-    """
-    c = client()
-    scopes = SCOPE_SETS[scope_set]
-    items = c.auth_configs.list(toolkit_slug=TOOLKIT).items
-    mine = [a for a in items if a.name == AUTH_CONFIG_NAME]
+def ensure_auth_config(service="docs"):
+    """Create (or update) the auth config with the chosen scopes and a Composio-side allow-list:
+    Composio refuses to run any other tool for connections made through this config."""
+    c, s = client(), SERVICES[service]
+    items = c.auth_configs.list(toolkit_slug=s["toolkit"]).items
+    mine = [a for a in items if a.name == s["auth_config_name"]]
     if mine:
         ac_id = mine[0].id
     else:
-        ac_id = c.auth_configs.create(TOOLKIT, {"type": "use_composio_managed_auth", "name": AUTH_CONFIG_NAME,
-                                                "credentials": {"scopes": scopes}}).id
-    c.auth_configs.update(ac_id, options={"type": "default", "scopes": scopes,
-                                          "tool_access_config": {"tools_available_for_execution": ALLOWED_TOOLS}})
+        ac_id = c.auth_configs.create(s["toolkit"], {"type": "use_composio_managed_auth", "name": s["auth_config_name"],
+                                                     "credentials": {"scopes": s["scopes"]}}).id
+    c.auth_configs.update(ac_id, options={"type": "default", "scopes": s["scopes"],
+                                          "tool_access_config": {"tools_available_for_execution": s["tools"]}})
     return ac_id
 
 
 def auth_config_summary(auth_config_id):
-    """Safe, display-only facts about the auth config (never credentials)."""
+    """Safe, display-only facts about an auth config (never credentials)."""
     a = client().auth_configs.get(auth_config_id)
     creds = a.credentials or {}
     scopes = creds.get("scopes") or creds.get("scope")
+    if isinstance(scopes, str):
+        scopes = [x for x in scopes.replace(",", " ").split() if x]
     return {
-        "id": a.id,
-        "name": a.name,
-        "managed_by_composio": a.is_composio_managed,
-        "auth_scheme": a.auth_scheme,
+        "id": a.id, "name": a.name, "managed_by_composio": a.is_composio_managed, "auth_scheme": a.auth_scheme,
         "scopes_configured": scopes,
-        "restricted_to_tools": a.restrict_to_following_tools or [],
         "tools_available_for_execution": (a.tool_access_config.tools_available_for_execution
-                                           if a.tool_access_config else None),
+                                          if a.tool_access_config else None),
         "connections": int(a.no_of_connections or 0),
     }
 
 
-# ---- One user's Google connection ----------------------------------------------------------
+# ---- One user's connection to one service ---------------------------------------------------
 
 @dataclass
 class Connection:
-    status: str  # "connected", "not connected", or Composio's status word (e.g. EXPIRED)
+    status: str  # "connected", "not connected", or Composio's status word (e.g. expired)
     account_id: str | None = None  # Composio's connection ID, e.g. ca_xxx. A label, not a secret.
     email: str | None = None
     granted_scopes: list | None = None
@@ -151,17 +167,13 @@ class Connection:
     def ok(self):
         return self.status == "connected"
 
-    def short_id(self):
-        return f"…{self.account_id[-6:]}" if self.account_id else "none"
-
 
 def _granted_scopes(item):
     """Read ONLY the 'scope' field of a connection (what the user agreed to on Google's screen).
     The same object can hold tokens; we never read, keep or print anything else from it."""
     try:
         state = item.state.model_dump() if hasattr(item.state, "model_dump") else dict(item.state)
-        val = state.get("val") or {}
-        scope = val.get("scope")
+        scope = (state.get("val") or {}).get("scope")
     except Exception:
         return None
     if isinstance(scope, str):
@@ -171,30 +183,33 @@ def _granted_scopes(item):
     return None
 
 
+def _proxy_get(endpoint, account_id, user_id):
+    """Read-only GET to Google through Composio's proxy (the token stays inside Composio).
+    Used by the APP for checks, never offered to the AI."""
+    r = client().tools.proxy(endpoint=endpoint, method="GET", connected_account_id=account_id, user_id=user_id)
+    data = getattr(r, "data", None)
+    return data if isinstance(data, dict) else {}
+
+
 def _connected_email(account_id, user_id):
-    """Which Google account is this? Asked by the APP (not the AI), read-only, through Composio's
-    proxy, so the token stays inside Composio. Tries two Google endpoints; either may be
-    unavailable depending on which permissions the connection has."""
-    c = client()
+    """Which Google account is this? Tries endpoints that each service's permissions allow."""
     for endpoint, pick in (
         ("https://www.googleapis.com/oauth2/v2/userinfo", lambda d: d.get("email")),
-        ("https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)",
-         lambda d: (d.get("user") or {}).get("emailAddress")),
+        ("https://www.googleapis.com/calendar/v3/calendars/primary", lambda d: d.get("id")),
     ):
         try:
-            r = c.tools.proxy(endpoint=endpoint, method="GET", connected_account_id=account_id,
-                              user_id=user_id)
-            data = getattr(r, "data", None)
-            if isinstance(data, dict) and pick(data):
-                return pick(data)
+            found = pick(_proxy_get(endpoint, account_id, user_id))
+            if found and "@" in found:
+                return found
         except Exception:
             continue
     return None
 
 
-def get_connection(user_id, auth_config_id, with_email=True):
-    """The user's current Google Docs connection, looked up by THEIR user ID only."""
-    items = client().connected_accounts.list(user_ids=[user_id], auth_config_ids=[auth_config_id]).items
+def get_connection(user_id, service="docs", with_email=True):
+    """The user's current connection to a service, looked up by THEIR user ID only."""
+    ac = find_auth_config(service)
+    items = client().connected_accounts.list(user_ids=[user_id], auth_config_ids=[ac]).items
     if not items:
         return Connection("not connected")
     active = [i for i in items if i.status == "ACTIVE" and not getattr(i, "is_disabled", False)]
@@ -211,39 +226,49 @@ def get_connection(user_id, auth_config_id, with_email=True):
     return Connection("connected", item.id, email, _granted_scopes(item), note)
 
 
-def start_connection(user_id, auth_config_id, callback_url):
-    """Ask Composio for a hosted sign-in link for this user. Returns the URL to open.
-
-    Uses connected_accounts.link(): the SDK marks the older initiate() as retired for
-    Composio-managed OAuth (2026)."""
-    req = client().connected_accounts.link(user_id, auth_config_id, callback_url=callback_url)
+def start_connection(user_id, service, callback_url):
+    """Ask Composio for a hosted sign-in link for this user and service. Returns the URL.
+    Uses connected_accounts.link(): initiate() is retired for Composio-managed OAuth (2026)."""
+    req = client().connected_accounts.link(user_id, find_auth_config(service), callback_url=callback_url)
     return req.redirect_url
 
 
 def disconnect(account_id):
-    """Delete the connection in Composio. Note: this removes Composio's copy of the access.
-    Google may still list Composio under the account's third-party access until revoked there."""
+    """Delete the connection in Composio. This removes Composio's record; Google still lists
+    Composio under the account's third-party access until revoked there (seen in testing)."""
     return client().connected_accounts.delete(account_id)
 
 
 # ---- Tools -----------------------------------------------------------------------------------
 
-def tool_definitions(user_id):
-    """What the AI model is shown: Composio's own definitions of ONLY the allowed tools, already in
-    the OpenAI "function calling" format. Also returns each tool's version (so we run exactly the
-    version the model saw) and the Google permissions Composio says each tool needs."""
+def tool_definitions(user_id, service="docs"):
+    """What the AI model is shown: Composio's own definitions of ONLY this service's allowed
+    tools, in the OpenAI "function calling" format, trimmed to MODEL_FIELDS where set. Also
+    returns each tool's version (we run exactly the version the model saw), the Google
+    permissions Composio says it needs, and the input fields the model may fill."""
     c = client()
-    raw = c.tools.get_raw_composio_tools(tools=ALLOWED_TOOLS)
-    meta = {t.slug: {"version": getattr(t, "version", None),
-                     "scopes_needed": list(getattr(t, "scopes", None) or []),
-                     "input_fields": sorted((t.input_parameters or {}).get("properties", {}).keys())}
-            for t in raw}
-    missing = set(ALLOWED_TOOLS) - set(meta)
+    slugs = SERVICES[service]["tools"]
+    raw = c.tools.get_raw_composio_tools(tools=slugs)
+    meta = {}
+    for t in raw:
+        fields = sorted((t.input_parameters or {}).get("properties", {}).keys())
+        meta[t.slug] = {"version": getattr(t, "version", None), "scopes_needed": list(getattr(t, "scopes", None) or []),
+                        "input_fields": MODEL_FIELDS.get(t.slug, fields), "all_fields": len(fields)}
+    missing = set(slugs) - set(meta)
     if missing:
         raise SetupError(f"Composio didn't return these tools: {', '.join(sorted(missing))}.")
-    defs = [dict(d) for d in c.tools.get(user_id=user_id, tools=ALLOWED_TOOLS)]
-    for d in defs:  # plain dicts for the HTTP request; drop the empty "strict" flag
-        d["function"] = {k: v for k, v in dict(d["function"]).items() if v is not None}
+    defs = []
+    for d in c.tools.get(user_id=user_id, tools=slugs):
+        d = dict(d)
+        fn = {k: v for k, v in dict(d["function"]).items() if v is not None}
+        keep = MODEL_FIELDS.get(fn["name"])
+        if keep:
+            params = dict(fn.get("parameters") or {})
+            params["properties"] = {k: v for k, v in (params.get("properties") or {}).items() if k in keep}
+            params["required"] = [r for r in (params.get("required") or []) if r in keep]
+            fn["parameters"] = params
+        d["function"] = fn
+        defs.append(d)
     return defs, meta
 
 
@@ -251,24 +276,37 @@ def execute(slug, arguments, user_id, account_id, version):
     """Run ONE approved tool request for the active user.
 
     The account is chosen here, by the app, from the active user's connection. The AI model has
-    no say: the tool definitions it sees contain no account or user field, and we drop any
-    unexpected fields it sends. The SDK sends this without automatic retries (a retry after a
-    timeout could create a second doc).
+    no say: the tool definitions it sees contain no account or user field, and unexpected fields
+    are dropped before this point. Risky fields are fixed by the app (FIXED_ARGS). The SDK sends
+    this without automatic retries (a retry after a timeout could create a duplicate).
     """
     if slug not in ALLOWED_TOOLS:
         raise ValueError(f"Tool {slug} is not on the allowed list.")
-    return client().tools.execute(slug, arguments, user_id=user_id, connected_account_id=account_id,
-                                  version=version)
+    args = {**arguments, **FIXED_ARGS.get(slug, {})}
+    return client().tools.execute(slug, args, user_id=user_id, connected_account_id=account_id, version=version)
+
+
+def doc_markdown(document_id, user_id, account_id):
+    """Read-only, run by the APP (not the AI): the doc's CURRENT content as Markdown, including any
+    edits the user made in Google Docs. Uses Drive's export through Composio's proxy and the Docs
+    connection the user already has (its drive scope covers it). Returns None if it can't."""
+    try:
+        r = client().tools.proxy(endpoint=f"https://www.googleapis.com/drive/v3/files/{document_id}/export"
+                                 "?mimeType=text/markdown", method="GET",
+                                 connected_account_id=account_id, user_id=user_id)
+        data = getattr(r, "data", None)
+        if isinstance(data, bytes):
+            data = data.decode("utf-8", "replace")
+        return data if isinstance(data, str) and data.strip() else None
+    except Exception:
+        return None
 
 
 def doc_owner_email(document_id, user_id, account_id):
-    """Verification step run by the APP after the doc is created: ask Google Drive (through
-    Composio's proxy, read-only) who owns the new doc. Returns None if not permitted."""
+    """Verification run by the APP after a doc is created: who owns it, per Google Drive."""
     try:
-        r = client().tools.proxy(
-            endpoint=f"https://www.googleapis.com/drive/v3/files/{document_id}?fields=owners(emailAddress)",
-            method="GET", connected_account_id=account_id, user_id=user_id)
-        data = getattr(r, "data", None) or {}
+        data = _proxy_get(f"https://www.googleapis.com/drive/v3/files/{document_id}?fields=owners(emailAddress)",
+                          account_id, user_id)
         owners = data.get("owners") or []
         return owners[0].get("emailAddress") if owners else None
     except Exception:

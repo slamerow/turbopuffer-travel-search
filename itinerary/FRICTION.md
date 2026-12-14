@@ -36,15 +36,18 @@ Running log, written as things happen (Dec 14, 2026). Composio Python SDK 0.36.0
   answered "401 Invalid API key". Clear error, quick fix (about 5 minutes).
 - **Composio suggests installing a "Composio skill"** (an add-on for AI coding assistants) during
   onboarding. Not needed for this build, but it's a decision point for a non-engineer.
+
 - **My bug, from guessing a field name (about 10 minutes).** I assumed auth configs have an
   `is_disabled` flag like connected accounts do; they have `status: ENABLED/DISABLED` instead.
   The app crashed on first launch. Same concept, two different shapes in the same SDK, and the
   reason "read the SDK, don't assume" matters.
 - **Deprecation warning while setting the allow-list.** `auth_configs.update(..., tool_access_config=...)`
   printed a deprecation warning but still worked. The docs didn't say what replaces it.
+
 - **Google sign-in for User A took seconds** once the demo account was verified and logged in.
   Composio's managed Google app showed no "unverified app" warning. Google added `openid` to
   the three requested scopes (it comes with sharing the email address).
+
 - **User B's Google sign-in was also quick** (seconds). Same consent screen, no warnings.
 - **Adding User B needed no code change**, only a second user ID. Each doc landed in the right
   account, checked by asking Google Drive (read-only) for each account's docs created today.
@@ -87,3 +90,27 @@ Running log, written as things happen (Dec 14, 2026). Composio Python SDK 0.36.0
   haven't checked whether Composio masks them). Either way, the Composio project API key is
   effectively a master key for every customer's connections and must be guarded like one.
   Question for Composio: are token values masked by default, and can that be enforced?
+
+## Round 2: Google Calendar and the merged app
+
+- **Two defaults in Composio's create-event tool surprised me.** `create_meeting_room` defaults
+  to true (every event gets a Google Meet link) and `exclude_organizer` defaults to false (the
+  organizer is added as a guest, so Google shows "Going?" on your own event). Both are now fixed
+  by the app, not left to the AI. The tool's own description also says `send_updates` defaults
+  to "all", which emails every attendee. Worth reading every default before letting an agent
+  loose on a write tool.
+- **Timed events need a real time zone.** Without one, or with a UTC offset, the tool quietly
+  falls back to UTC. The app now checks the time zone name before approval.
+- **The AI named the doc before writing it.** The title said "8 days" and the content had 11,
+  because the title is set when the doc is created (step 1) and can't change. The app now
+  compares the two before you see the write request and sends mismatches back to the AI.
+- **Reading the doc back worked through Composio's proxy** (Drive export as Markdown) with the
+  existing Docs connection, no extra tool for the AI. Google's Markdown differs from what we
+  wrote (bold headings, `*` bullets, backslash escapes), so the app normalizes it.
+- **Calendar permission gap.** Tools need `calendar.events` at most; Composio's managed app only
+  offers full `calendar` + `calendar.events`, not `calendar.app.created`.
+- **SDK:** `auth_configs.update(..., tool_access_config=...)` prints a deprecation warning but
+  still applies the allow-list.
+- **AI reranking isn't repeatable.** Asking the AI judge for a top 20 instead of a top 10
+  reshuffled the top. The app now asks once and "Show more" reveals more of the same list.
+- **Laptop lid closed = Streamlit "Connection error".** The app keeps running; reload the tab.

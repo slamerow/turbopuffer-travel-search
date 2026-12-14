@@ -40,7 +40,7 @@ section("2. Google Docs auth config")
 ac = cx.find_auth_config(create_if_missing=True)
 print(json.dumps(cx.auth_config_summary(ac), indent=1))
 try:
-    tk = cx.client().toolkits.get(cx.TOOLKIT)
+    tk = cx.client().toolkits.get("googledocs")
     d = tk.model_dump() if hasattr(tk, "model_dump") else {}
     for key in ("composio_managed_auth_schemes", "auth_config_details", "composio_managed_auth"):
         if d.get(key):
@@ -76,7 +76,7 @@ except Exception as e:
     print("couldn't list models:", type(e).__name__)
 tools, meta = cx.tool_definitions(cx.USERS["A"]["user_id"])
 print("tools given to the model:", [t["function"]["name"] for t in tools])
-msgs = [{"role": "system", "content": agent.TEST_SYSTEM},
+msgs = [{"role": "system", "content": agent.SYSTEM_TEST},
         {"role": "user", "content": "Title: dry run (not executed)"}]
 msg, usage = agent.call_model(msgs, tools)
 calls = msg.get("tool_calls") or []
